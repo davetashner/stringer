@@ -239,7 +239,8 @@ func TestApplyWorkspaceMembers(t *testing.T) {
 	want := []string{filepath.Join("mono", "svc-a"), "mono"}
 	assert.Equal(t, want, cfg.CollectorOpts["gitlog"].WorkspaceMembers)
 	assert.Equal(t, want, cfg.CollectorOpts["lotteryrisk"].WorkspaceMembers)
-	assert.Len(t, cfg.CollectorOpts, 2)
+	assert.Equal(t, want, cfg.CollectorOpts["github"].WorkspaceMembers)
+	assert.Len(t, cfg.CollectorOpts, 3)
 
 	// Existing options for those collectors are preserved.
 	cfg = signal.ScanConfig{CollectorOpts: map[string]signal.CollectorOpts{"gitlog": {GitDepth: 7}}}
