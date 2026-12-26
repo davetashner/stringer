@@ -1,0 +1,25 @@
+{
+  "repo": "BurntSushi/ripgrep",
+  "sha": "496a9db8afade4e21334133af92fabff15f7cf4e",
+  "sha_date": "2026-12-23",
+  "depth": 100,
+  "generated": "2026-12-26",
+  "stringer": "stringer dev",
+  "source_commit": "74c2adfd548ff1b4fa58a8396a1efb18f406b47c",
+  "ignored_kinds": {"gitlog": ["churn", "stale-branch"], "docstale": ["doc-code-drift"]},
+  "perf": {"max_seconds": 60, "max_ratio": 10, "ratio_floor_seconds": 5},
+  "collectors": {
+    "apidrift": {"signals": 0, "kinds": {}, "seconds": 0.01},
+    "complexity": {"signals": 53, "kinds": {"complex-function": 53}, "seconds": 0.76},
+    "configdrift": {"signals": 0, "kinds": {}, "seconds": 0.21},
+    "coupling": {"signals": 0, "kinds": {}, "seconds": 0.34},
+    "deadcode": {"signals": 0, "kinds": {}, "seconds": 0.4},
+    "docstale": {"signals": 0, "kinds": {}, "seconds": 0.86},
+    "duplication": {"signals": 385, "kinds": {"code-clone": 117, "near-clone": 268}, "seconds": 0.93},
+    "githygiene": {"signals": 0, "kinds": {}, "seconds": 0.42},
+    "gitlog": {"signals": 0, "kinds": {}, "seconds": 0.43},
+    "lotteryrisk": {"signals": 8, "kinds": {"low-lottery-risk": 8}, "seconds": 0.81},
+    "patterns": {"signals": 21, "kinds": {"large-file": 5, "missing-tests": 16}, "seconds": 0.65},
+    "todos": {"signals": 7, "kinds": {"fixme": 3, "todo": 4}, "seconds": 0.48}
+  }
+}

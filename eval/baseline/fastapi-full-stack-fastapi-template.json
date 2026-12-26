@@ -1,0 +1,25 @@
+{
+  "repo": "fastapi/full-stack-fastapi-template",
+  "sha": "7578e890e346fad139e34ce8900fd6b72ef7ccb1",
+  "sha_date": "2026-12-21",
+  "depth": 100,
+  "generated": "2026-12-26",
+  "stringer": "stringer dev",
+  "source_commit": "74c2adfd548ff1b4fa58a8396a1efb18f406b47c",
+  "ignored_kinds": {"gitlog": ["churn", "stale-branch"], "docstale": ["doc-code-drift"]},
+  "perf": {"max_seconds": 60, "max_ratio": 10, "ratio_floor_seconds": 5},
+  "collectors": {
+    "apidrift": {"signals": 0, "kinds": {}, "seconds": 0.0},
+    "complexity": {"signals": 1, "kinds": {"complex-function": 1}, "seconds": 0.19},
+    "configdrift": {"signals": 0, "kinds": {}, "seconds": 0.07},
+    "coupling": {"signals": 0, "kinds": {}, "seconds": 0.15},
+    "deadcode": {"signals": 1, "kinds": {"unused-type": 1}, "seconds": 0.24},
+    "docstale": {"signals": 0, "kinds": {}, "seconds": 0.19},
+    "duplication": {"signals": 110, "kinds": {"code-clone": 21, "near-clone": 89}, "seconds": 0.75},
+    "githygiene": {"signals": 0, "kinds": {}, "seconds": 0.22},
+    "gitlog": {"signals": 0, "kinds": {}, "seconds": 0.44},
+    "lotteryrisk": {"signals": 3, "kinds": {"low-lottery-risk": 3}, "seconds": 0.49},
+    "patterns": {"signals": 75, "kinds": {"low-test-ratio": 10, "missing-tests": 65}, "seconds": 1.13},
+    "todos": {"signals": 0, "kinds": {}, "seconds": 0.2}
+  }
+}

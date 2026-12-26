@@ -1,0 +1,25 @@
+{
+  "repo": "spring-projects/spring-petclinic",
+  "sha": "3be767b4d6ebde5e331302c546d31a3e6884737c",
+  "sha_date": "2026-12-14",
+  "depth": 100,
+  "generated": "2026-12-26",
+  "stringer": "stringer dev",
+  "source_commit": "74c2adfd548ff1b4fa58a8396a1efb18f406b47c",
+  "ignored_kinds": {"gitlog": ["churn", "stale-branch"], "docstale": ["doc-code-drift"]},
+  "perf": {"max_seconds": 60, "max_ratio": 10, "ratio_floor_seconds": 5},
+  "collectors": {
+    "apidrift": {"signals": 0, "kinds": {}, "seconds": 0.0},
+    "complexity": {"signals": 0, "kinds": {}, "seconds": 0.05},
+    "configdrift": {"signals": 0, "kinds": {}, "seconds": 0.03},
+    "coupling": {"signals": 0, "kinds": {}, "seconds": 0.06},
+    "deadcode": {"signals": 13, "kinds": {"unused-function": 13}, "seconds": 0.11},
+    "docstale": {"signals": 0, "kinds": {}, "seconds": 0.09},
+    "duplication": {"signals": 14, "kinds": {"code-clone": 3, "near-clone": 11}, "seconds": 0.19},
+    "githygiene": {"signals": 0, "kinds": {}, "seconds": 0.12},
+    "gitlog": {"signals": 0, "kinds": {}, "seconds": 0.13},
+    "lotteryrisk": {"signals": 0, "kinds": {}, "seconds": 0.09},
+    "patterns": {"signals": 0, "kinds": {}, "seconds": 0.05},
+    "todos": {"signals": 0, "kinds": {}, "seconds": 0.11}
+  }
+}
