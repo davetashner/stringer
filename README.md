@@ -13,7 +13,7 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/davetashner/stringer/badge)](https://securityscorecards.dev/viewer/?uri=github.com/davetashner/stringer)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/11942/badge?v=2)](https://www.bestpractices.dev/projects/11942)
 
-> **v1.11.4** is a maintenance patch: it updates the MCP `go-sdk` to 1.9.0, `x/mod` to 0.43 and `x/tools` to 0.52, and refreshes pinned CI actions. v1.11.3 built release binaries with Go 1.26.11, which fixes a `net/http` standard library vulnerability (GO-2026-6859) reachable from stringer's code. v1.11.2 moved builds to Go 1.26.10 and `golang.org/x/net` 0.62 and fixed signal paths and exclude globs on Windows. v1.11.1 converted `--git-since` shorthand such as `90d` to an absolute date before it reaches `git log`. v1.11.0, the benchmark-driven accuracy and performance release, is described in [docs/research/benchmark-2026-09.md](docs/research/benchmark-2026-09.md). Full details in the [release notes](https://github.com/davetashner/stringer/releases/latest).
+> **v1.12.0** brings `.gitignore`-aware scanning (`--include-ignored` to opt back in), read-only XDG scan history (no untracked `.stringer/` writes in scanned repos), `pnpm-lock.yaml` and `yarn.lock` CVE resolution, a `vulnerabilities` section in `stringer report`, CLI/MCP scan parity (`-e/--exclude`, `--include-demo-paths`, `--include-ignored`), `.gitattributes` generated-file churn filtering, e2e-covered UI component down-ranking, 3.5× faster monorepo `dephealth` via registry response caching, and zero keyword-led JS/Java complexity or `.d.ts` dead-code false positives. Evaluated across 11 pinned repositories in [docs/research/benchmark-2026-12.md](docs/research/benchmark-2026-12.md). Full details in the [release notes](https://github.com/davetashner/stringer/releases/latest).
 
 **Codebase archaeology for developers and AI agents.** Stringer scans a repo for the tech debt already recorded in it — TODOs, vulnerable dependencies, single-owner code, complexity hotspots, stale branches — and turns it into structured output you can act on.
 
@@ -217,6 +217,7 @@ The flags you'll reach for most:
 | `--delta` | Only output new signals since the last scan |
 | `--max-issues` | Cap output count |
 | `-e, --exclude` | Glob patterns to exclude from scanning |
+| `--include-ignored` | Include files ignored by `.gitignore` (skipped by default) |
 | `--paths` | Restrict scanning to specific files or directories |
 | `--no-llm` | Skip all LLM passes |
 
@@ -226,7 +227,7 @@ The full flag tables for `scan` and every other command live in [docs/cli-refere
 
 | Command | What it does |
 |---------|--------------|
-| `stringer report .` | Repo health report: lottery risk, churn, hotspots, trends, recommendations. `--format html-dir` exports a dashboard |
+| `stringer report .` | Repo health report: lottery risk, churn, hotspots, vulnerabilities, trends, recommendations. `--format html-dir` exports a dashboard |
 | `stringer docs .` | Generate an `AGENTS.md` scaffold from repo structure (`--update` preserves manual sections) |
 | `stringer context .` | Compact repo summary for AI prompts: structure, recent activity, open work |
 | `stringer init .` | Bootstrap `.stringer.yaml`, an AGENTS.md section, and MCP registration |
