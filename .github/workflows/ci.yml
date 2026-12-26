@@ -32,12 +32,48 @@ jobs:
       - run: go build ./...
       - run: go test -race -count=1 ./...
 
+  # Skip scarce cross-platform runners (macOS arm64 / Windows) on docs-only or
+  # asset-only changes where no Go code, scripts, or CI config changed.
+  detect-changes:
+    name: Detect Code Changes
+    runs-on: ubuntu-latest
+    outputs:
+      run_cross_platform: ${{ steps.filter.outputs.run_cross_platform }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.sha }}"
+          fi
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "run_cross_platform=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only "$base".."$head")
+          non_docs=$(echo "$changed" | grep -vE '^(docs/|assets/|eval/README\.md$|[^/]+\.md$)' || true)
+          if [ -n "$non_docs" ]; then
+            echo "Code/CI files changed — running cross-platform tests."
+            echo "run_cross_platform=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs/assets-only change — skipping cross-platform tests."
+            echo "run_cross_platform=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # Release binaries ship for darwin and windows too, and the collectors lean
   # on filepath handling, line endings and git subprocesses. This is a separate
   # job (not a matrix leg of `test`) so the required "Test (Go 1.26)" check name
   # stays stable; it is not a required check until it has been green for a while.
   test-cross-platform:
     name: Test (${{ matrix.os }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run_cross_platform == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
