@@ -38,6 +38,9 @@ type flagOverrides struct {
 
 	// HistoryDepth filters closed items older than this duration (scan-only).
 	HistoryDepth string
+
+	// IncludeIgnored disables automatic .gitignore skipping (all collectors).
+	IncludeIgnored bool
 }
 
 // applyFlagOverrides wires CLI flag values into the per-collector options map
@@ -117,6 +120,15 @@ func applyFlagOverrides(cfg *signal.ScanConfig, flags flagOverrides) {
 		for _, name := range collector.List() {
 			co := cfg.CollectorOpts[name]
 			co.IncludePatterns = append(co.IncludePatterns, flags.Paths...)
+			cfg.CollectorOpts[name] = co
+		}
+	}
+
+	// 8. --include-ignored → all collectors.
+	if flags.IncludeIgnored {
+		for _, name := range collector.List() {
+			co := cfg.CollectorOpts[name]
+			co.IncludeIgnored = true
 			cfg.CollectorOpts[name] = co
 		}
 	}

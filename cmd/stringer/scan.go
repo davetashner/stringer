@@ -58,6 +58,7 @@ var (
 	scanNoWorkspaces      bool
 	scanNoBaseline        bool
 	scanSARIFBaseline     string
+	scanIncludeIgnored    bool
 )
 
 // scanCmd is the subcommand for scanning a repository.
@@ -102,6 +103,7 @@ func init() {
 	scanCmd.Flags().BoolVar(&scanNoWorkspaces, "no-workspaces", false, "disable monorepo auto-detection, scan root as single directory")
 	scanCmd.Flags().BoolVar(&scanNoBaseline, "no-baseline", false, "skip baseline suppression filtering")
 	scanCmd.Flags().StringVar(&scanSARIFBaseline, "sarif-baseline", "", "previous SARIF file for baseline comparison (requires --format sarif)")
+	scanCmd.Flags().BoolVar(&scanIncludeIgnored, "include-ignored", false, "scan files ignored by .gitignore (skipped by default)")
 }
 
 // scanContext holds shared state across the scan lifecycle, reducing parameter
@@ -520,6 +522,7 @@ func loadScanConfig(cmd *cobra.Command, absPath, gitRoot string) (signal.ScanCon
 		Paths:            scanPaths,
 		IncludeClosed:    scanIncludeClosed,
 		HistoryDepth:     scanHistoryDepth,
+		IncludeIgnored:   scanIncludeIgnored,
 	})
 
 	return scanCfg, fileCfg, nil

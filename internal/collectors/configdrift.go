@@ -100,11 +100,6 @@ func (c *ConfigDriftCollector) Collect(ctx context.Context, repoPath string, opt
 	excludes := mergeExcludes(opts.ExcludePatterns)
 	metrics := &ConfigDriftMetrics{}
 
-	gitRoot := opts.GitRoot
-	if gitRoot == "" {
-		gitRoot = repoPath
-	}
-
 	// Phase 1: Discover env template files in repo root.
 	templates := discoverEnvTemplates(repoPath)
 	metrics.EnvTemplatesFound = len(templates)
@@ -121,41 +116,14 @@ func (c *ConfigDriftCollector) Collect(ctx context.Context, repoPath string, opt
 
 	// Phase 2: Walk source files and extract env var references.
 	codeVars := make(map[string]string) // var name → first file path
-	err := FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		if d.IsDir() {
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
-		}
-
+	err := walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(absPath, relPath string, _ os.DirEntry) error {
 		ext := strings.ToLower(filepath.Ext(relPath))
 		patterns, ok := envExtPatterns[ext]
 		if !ok {
 			return nil
 		}
 
-		vars := extractEnvVars(filepath.Join(repoPath, relPath), patterns)
+		vars := extractEnvVars(absPath, patterns)
 		for _, v := range vars {
 			if _, exists := codeVars[v]; !exists {
 				codeVars[v] = relPath
@@ -235,7 +203,7 @@ func (c *ConfigDriftCollector) Collect(ctx context.Context, repoPath string, opt
 	c.metrics = metrics
 
 	// Enrich timestamps from git log.
-	enrichTimestamps(ctx, gitRoot, signals)
+	enrichTimestamps(ctx, repoPath, signals)
 
 	return signals, nil
 }
@@ -290,6 +258,7 @@ func extractEnvVars(absPath string, patterns []*regexp.Regexp) []string {
 
 	seen := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		for _, pat := range patterns {
@@ -321,34 +290,7 @@ func findDeadConfigKeys(ctx context.Context, repoPath string, templateKeys map[s
 	// Build per-key reference found map.
 	keyFound := make(map[string]bool, len(templateKeys))
 
-	_ = FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error { //nolint:errcheck // best-effort directory scan; empty result on failure is acceptable
-		if walkErr != nil {
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		if d.IsDir() {
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
-		}
-
+	_ = walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(path, relPath string, _ os.DirEntry) error { //nolint:errcheck // best-effort directory scan; empty result on failure is acceptable
 		// Skip env files themselves.
 		base := filepath.Base(relPath)
 		if strings.HasPrefix(base, ".env") {

@@ -93,6 +93,9 @@ type CollectorConfig struct {
 	// Patterns collector test-ratio settings.
 	TestRatioThreshold float64 `yaml:"test_ratio_threshold,omitempty"`
 	TestRatioMinFiles  int     `yaml:"test_ratio_min_files,omitempty"`
+
+	// IncludeIgnored disables automatic .gitignore filtering for this collector.
+	IncludeIgnored *bool `yaml:"include_ignored,omitempty"`
 }
 
 // SecretPatternConfig holds a user-defined secret pattern from .stringer.yaml.

@@ -133,11 +133,6 @@ func (c *APIDriftCollector) Collect(ctx context.Context, repoPath string, opts s
 	excludes := mergeExcludes(opts.ExcludePatterns)
 	metrics := &APIDriftMetrics{}
 
-	gitRoot := opts.GitRoot
-	if gitRoot == "" {
-		gitRoot = repoPath
-	}
-
 	// Phase 1: Discover spec files and extract route paths.
 	specRoutes := make(map[string]string) // normalized route → spec file
 	specFiles := discoverSpecFiles(repoPath)
@@ -161,34 +156,7 @@ func (c *APIDriftCollector) Collect(ctx context.Context, repoPath string, opts s
 
 	// Phase 2: Walk source files and extract code route registrations.
 	codeRoutes := make(map[string]string) // normalized route → source file
-	err := FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		if d.IsDir() {
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
-		}
-
+	err := walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(absPath, relPath string, _ os.DirEntry) error {
 		ext := strings.ToLower(filepath.Ext(relPath))
 
 		// Check for Next.js file-path routes (pages/api/ convention).
@@ -205,7 +173,7 @@ func (c *APIDriftCollector) Collect(ctx context.Context, repoPath string, opts s
 			return nil
 		}
 
-		routes := extractCodeRoutes(filepath.Join(repoPath, relPath), patterns)
+		routes := extractCodeRoutes(absPath, patterns)
 		for _, r := range routes {
 			if !strings.HasPrefix(r, "/") {
 				continue
@@ -283,7 +251,7 @@ func (c *APIDriftCollector) Collect(ctx context.Context, repoPath string, opts s
 	c.metrics = metrics
 
 	// Enrich timestamps from git log.
-	enrichTimestamps(ctx, gitRoot, signals)
+	enrichTimestamps(ctx, repoPath, signals)
 
 	return signals, nil
 }
@@ -319,6 +287,7 @@ func extractSpecRoutes(absPath string) []string {
 	var routes []string
 	inPaths := false
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 
@@ -362,6 +331,7 @@ func extractCodeRoutes(absPath string, patterns []*regexp.Regexp) []string {
 
 	seen := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		for _, pat := range patterns {

@@ -85,6 +85,31 @@ func ListTrackedFiles(ctx context.Context, repoDir string) (map[string]bool, err
 	return tracked, nil
 }
 
+// ListIgnoredPaths runs `git ls-files -z --others --ignored --exclude-standard --directory`
+// in repoDir and returns the sets of gitignored directories (without trailing
+// slash) and gitignored files, all relative to repoDir and slash-separated.
+// Tracked files are never included even if they match a .gitignore rule.
+// Returns an error when repoDir is not inside a git work tree or git is unavailable.
+func ListIgnoredPaths(ctx context.Context, repoDir string) (dirs, files map[string]bool, err error) {
+	out, err := Exec(ctx, repoDir, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+	if err != nil {
+		return nil, nil, err
+	}
+	dirs = make(map[string]bool)
+	files = make(map[string]bool)
+	for _, entry := range strings.Split(out, "\x00") {
+		if entry == "" {
+			continue
+		}
+		if strings.HasSuffix(entry, "/") {
+			dirs[strings.TrimSuffix(entry, "/")] = true
+		} else {
+			files[entry] = true
+		}
+	}
+	return dirs, files, nil
+}
+
 // BlameSingleLine runs `git blame --porcelain -L <line>,<line> -- <relPath>`
 // and returns the attribution for that line.
 func BlameSingleLine(ctx context.Context, repoDir, relPath string, line int) (*BlameLine, error) {

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/davetashner/stringer/internal/collector"
 	"github.com/davetashner/stringer/internal/gitcli"
 	"github.com/davetashner/stringer/internal/signal"
@@ -85,11 +87,12 @@ var defaultExcludePatterns = []string{
 	"**/*.bundle.js",
 	"**/*.production.js",
 	"**/*.development.js",
-	// Machine-generated source (Go codegen, protobuf, C# designers, …).
+	// Machine-generated source (Go codegen, protobuf, OpenAPI/router codegen, C# designers, …).
 	"**/zz_generated*.go",
 	"**/*.pb.go",
 	"**/*_string.go",
 	"**/*.generated.*",
+	"**/*.gen.*",
 	"**/*.g.cs",
 	"**/*.Designer.cs",
 }
@@ -168,45 +171,16 @@ func (c *TodoCollector) Collect(ctx context.Context, repoPath string, opts signa
 		gitDir = gitRoot
 	}
 
+	type pendingBlame struct {
+		idx          int
+		blameRelPath string
+		absPath      string
+	}
 	var signals []signal.RawSignal
+	var blames []pendingBlame
 	var fileCount int
 
-	err := FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil // skip unreadable entries
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		// Skip directories that match exclude patterns early.
-		if d.IsDir() {
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		// Skip excluded files.
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-
-		// Skip symlinks that resolve outside the repo tree to prevent traversal.
-		if d.Type()&os.ModeSymlink != 0 && isSymlinkOutsideRepo(path, repoPath) {
-			return nil
-		}
-
-		// Apply include-pattern filtering if patterns are set.
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
-		}
-
+	err := walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(path, relPath string, _ os.DirEntry) error {
 		// Skip binary files.
 		if isBinaryFile(path) {
 			return nil
@@ -229,12 +203,15 @@ func (c *TodoCollector) Collect(ctx context.Context, repoPath string, opts signa
 			blameRelPath, _ = filepath.Rel(gitRoot, path) //nolint:errcheck // best-effort relative path; falls back to absolute
 		}
 
-		for i := range found {
-			enrichWithBlame(ctx, gitDir, blameRelPath, &found[i], path)
-			found[i].Confidence = computeConfidence(found[i])
-		}
-
+		base := len(signals)
 		signals = append(signals, found...)
+		for i := range found {
+			blames = append(blames, pendingBlame{
+				idx:          base + i,
+				blameRelPath: blameRelPath,
+				absPath:      path,
+			})
+		}
 
 		fileCount++
 		if opts.ProgressFunc != nil && fileCount%500 == 0 {
@@ -246,6 +223,21 @@ func (c *TodoCollector) Collect(ctx context.Context, repoPath string, opts signa
 
 	if err != nil {
 		return nil, fmt.Errorf("walking repo: %w", err)
+	}
+
+	// Enrich with git blame in parallel (bounded concurrency) then score.
+	if len(blames) > 0 {
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(8)
+		for _, b := range blames {
+			b := b
+			g.Go(func() error {
+				enrichWithBlame(gctx, gitDir, b.blameRelPath, &signals[b.idx], b.absPath)
+				signals[b.idx].Confidence = computeConfidence(signals[b.idx])
+				return nil
+			})
+		}
+		_ = g.Wait()
 	}
 
 	// Build metrics from collected signals.
@@ -304,6 +296,7 @@ func scanFile(absPath, relPath string) ([]signal.RawSignal, error) {
 
 	var signals []signal.RawSignal
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	lineNo := 0
 
 	for scanner.Scan() {
