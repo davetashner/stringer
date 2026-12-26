@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/davetashner/stringer/internal/signal"
+	"github.com/davetashner/stringer/internal/state"
 )
 
 func TestResolveWorkspaces_NoWorkspacesFlag(t *testing.T) {
@@ -293,4 +294,66 @@ func TestApplyWorkspaceMembers_ExcludesNestedMembers(t *testing.T) {
 	cfg = signal.ScanConfig{}
 	applyWorkspaceMembers(&cfg, workspaceEntry{Name: "a", Path: members[1], Rel: "staging/a", Members: members}, root)
 	assert.Empty(t, cfg.ExcludePatterns)
+}
+
+func TestSaveAndLoadDeltaState_Monorepo(t *testing.T) {
+	dir := t.TempDir()
+	workspaces := []workspaceEntry{
+		{Name: "svc-a", Path: filepath.Join(dir, "svc-a"), Rel: "svc-a"},
+		{Name: "svc-b", Path: filepath.Join(dir, "svc-b"), Rel: "svc-b"},
+	}
+	signals := []signal.RawSignal{
+		{Source: "todos", Kind: "todo", FilePath: "svc-a/main.go", Line: 1, Title: "A", Workspace: "svc-a"},
+		{Source: "todos", Kind: "todo", FilePath: "svc-b/main.go", Line: 2, Title: "B", Workspace: "svc-b"},
+	}
+
+	require.NoError(t, saveDeltaState(dir, []string{"todos"}, signals, workspaces))
+
+	loaded, err := loadDeltaState(dir, workspaces)
+	require.NoError(t, err)
+	require.NotNil(t, loaded)
+	assert.Equal(t, 2, loaded.SignalCount)
+	assert.Empty(t, state.FilterNew(signals, loaded))
+}
+
+func TestSaveHistory_MonorepoPerWorkspaceAndReadOnly(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	workspaces := []workspaceEntry{
+		{Name: "svc-a", Path: filepath.Join(dir, "svc-a"), Rel: "svc-a"},
+		{Name: "svc-b", Path: filepath.Join(dir, "svc-b"), Rel: "svc-b"},
+	}
+	sigs := []signal.RawSignal{
+		{Source: "todos", Kind: "todo", FilePath: "svc-a/main.go", Title: "A", Workspace: "svc-a"},
+		{Source: "todos", Kind: "todo", FilePath: "svc-b/main.go", Title: "B", Workspace: "svc-b"},
+		{Source: "todos", Kind: "todo", FilePath: "svc-b/other.go", Title: "C", Workspace: "svc-b"},
+	}
+	res := &signal.ScanResult{
+		Signals: sigs,
+		Results: []signal.CollectorResult{
+			{Collector: "todos", Signals: sigs},
+		},
+	}
+
+	require.NoError(t, saveHistory(dir, res, workspaces))
+
+	// Repo stays clean (no .stringer/ created).
+	_, statErr := os.Stat(filepath.Join(dir, ".stringer"))
+	assert.True(t, os.IsNotExist(statErr))
+
+	// Root aggregate has all 3 signals; each workspace has only its own.
+	rootH, err := state.LoadHistoryAuto(dir, "")
+	require.NoError(t, err)
+	require.NotNil(t, rootH)
+	assert.Equal(t, 3, rootH.Entries[0].TotalSignals)
+
+	aH, err := state.LoadHistoryAuto(dir, "svc-a")
+	require.NoError(t, err)
+	require.NotNil(t, aH)
+	assert.Equal(t, 1, aH.Entries[0].TotalSignals)
+
+	bH, err := state.LoadHistoryAuto(dir, "svc-b")
+	require.NoError(t, err)
+	require.NotNil(t, bH)
+	assert.Equal(t, 2, bH.Entries[0].TotalSignals)
 }

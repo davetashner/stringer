@@ -82,7 +82,7 @@ stringer/
 │   │   ├── validate.go         # Validate() — multi-error validation
 │   │   ├── merge.go            # Merge() — file config + CLI merge
 │   │   ├── keypath.go          # Dot-notation key path navigation
-│   │   └── global.go           # Global config (~/.config/stringer/)
+│   │   └── global.go           # Global config (~/.config/stringer/) + LoadEffective()/MergeConfigs() layering repo .stringer.yaml over global defaults
 │   ├── context/            # Context generation (stringer context)
 │   │   ├── generator.go        # Context generation orchestration
 │   │   ├── githistory.go       # Git history analysis for context
@@ -113,9 +113,9 @@ stringer/
 │   │   ├── tasks.go            # Claude Code task format
 │   │   └── signalid.go         # Shared deterministic signal ID (str-: source+kind+file+line+title); StableSignalID (sts-: source+kind+file+title with standalone numbers masked, survives line shifts and metric changes) and LookupSuppression (exact, then stable) for baselines (DR-027)
 │   ├── pipeline/           # Scan orchestration
-│   │   ├── pipeline.go         # New(), Run() — parallel execution via errgroup; Progress callbacks + heartbeat
+│   │   ├── pipeline.go         # New(), Run() — parallel execution via errgroup; Progress callbacks + heartbeat; enforces per-collector MinConfidence; ApplyMaxIssues()
 │   │   ├── dedup.go            # Content-based signal deduplication
-│   │   ├── enrich.go           # Cross-signal confidence boosting (co-location)
+│   │   ├── enrich.go           # Cross-signal confidence boosting (exact file co-location + directory-scoped low-lottery-risk matching)
 │   │   ├── baseline.go         # FilterSuppressed() — baseline suppression filtering by exact ID or stable key
 │   │   └── validate.go         # ScanConfig validation
 │   ├── redact/             # Secret redaction
@@ -136,8 +136,8 @@ stringer/
 │   │   └── rename.go           # Atomic rename helper (overridable for tests)
 │   ├── signal/             # Domain types
 │   │   └── signal.go           # RawSignal, ScanConfig, ScanResult, CollectorOpts
-│   ├── state/              # Delta scan state persistence
-│   │   └── state.go            # Load/Save/FilterNew/Build for .stringer/last-scan.json
+│   ├── state/              # Delta scan state and trend history persistence
+│   │   └── state.go            # Load/Save/FilterNew/Build for .stringer/last-scan.json; SaveHistoryAuto/LoadHistoryAuto store scan-history.json under $XDG_STATE_HOME/stringer/ when .stringer/ does not already exist so scans stay read-only
 │   ├── validate/           # JSONL validation for beads compatibility
 │   │   └── validate.go         # Validate() — field-level JSONL validation
 │   └── testable/           # Interfaces for test mock injection
