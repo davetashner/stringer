@@ -138,6 +138,9 @@ func priorityDistribution(signals []signal.RawSignal) [4]int {
 	var dist [4]int
 	for _, sig := range signals {
 		p := mapConfidenceToPriority(sig.Confidence)
+		if sig.Priority != nil {
+			p = *sig.Priority
+		}
 		idx := p - 1
 		if idx >= 0 && idx < len(dist) {
 			dist[idx]++

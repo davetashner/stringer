@@ -61,7 +61,7 @@ func (c *VulnCollector) Name() string { return "vuln" }
 // Collect parses dependency manifests (go.mod, pom.xml, build.gradle/kts, Cargo.toml, *.csproj,
 // requirements.txt, pyproject.toml, package.json) in repoPath, queries OSV.dev for known
 // vulnerabilities, and returns signals with severity-based confidence scoring.
-func (c *VulnCollector) Collect(ctx context.Context, repoPath string, _ signal.CollectorOpts) ([]signal.RawSignal, error) {
+func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signal.CollectorOpts) ([]signal.RawSignal, error) {
 	// Gather queries from Go manifest (fatal on parse error).
 	goQueries, err := parseGoModQueries(repoPath)
 	if err != nil {
@@ -82,7 +82,7 @@ func (c *VulnCollector) Collect(ctx context.Context, repoPath string, _ signal.C
 	pythonFile, pythonQueries := parsePythonQueries(repoPath)
 
 	// Gather queries from Node.js manifest (non-fatal on parse error).
-	npmFile, npmQueries := parseNpmQueries(repoPath)
+	npmFile, npmQueries := parseNpmQueriesWithRoot(repoPath, opts.GitRoot)
 
 	// Gather queries from PHP manifest (non-fatal on parse error).
 	composerFile, composerQueries := parseComposerQueries(repoPath)
@@ -609,42 +609,112 @@ func parsePythonQueries(repoPath string) (string, []PackageQuery) {
 	return "", nil
 }
 
-// parseNpmQueries reads package-lock.json (preferred) or package.json and returns the
-// chosen filename and PackageQuery entries for OSV lookup.
-// Returns "", nil if no npm manifest exists or on parse error (non-fatal).
-// If package-lock.json exists, its resolved versions are used instead of semver ranges.
+// parseNpmQueries reads package-lock.json, pnpm-lock.yaml, yarn.lock (preferred)
+// or package.json and returns the chosen filename and PackageQuery entries.
 func parseNpmQueries(repoPath string) (string, []PackageQuery) {
-	// Try package-lock.json first (resolved versions, no false positives from ranges).
+	return parseNpmQueriesWithRoot(repoPath, "")
+}
+
+// parseNpmQueriesWithRoot resolves npm dependencies from lockfiles before
+// falling back to package.json ranges. In a pnpm monorepo workspace, it also
+// consults <gitRoot>/pnpm-lock.yaml's importers map for that workspace's exact
+// locked versions so floor false positives are avoided (issue #501).
+func parseNpmQueriesWithRoot(repoPath, gitRoot string) (string, []PackageQuery) {
+	if file, queries, stop := loadPackageLock(repoPath); stop || len(queries) > 0 {
+		return file, queries
+	}
+	if file, queries := loadSingleLockfile(repoPath, "pnpm-lock.yaml", func(b []byte) ([]PackageQuery, error) {
+		return parsePnpmLockDeps(b, "")
+	}); len(queries) > 0 {
+		return file, queries
+	}
+	if file, queries := loadSingleLockfile(repoPath, "yarn.lock", parseYarnLockDeps); len(queries) > 0 {
+		return file, queries
+	}
+	if file, queries := loadMonorepoPnpmLock(repoPath, gitRoot); len(queries) > 0 {
+		return file, queries
+	}
+	return loadPackageJSONQueries(repoPath)
+}
+
+func loadPackageLock(repoPath string) (string, []PackageQuery, bool) {
 	data, err := FS.ReadFile(filepath.Join(repoPath, "package-lock.json"))
-	if err == nil {
-		queries, parseErr := parseNpmLockDeps(data)
-		if parseErr != nil {
-			slog.Warn("vuln: parsing package-lock.json", "error", parseErr)
-			return "", nil
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("vuln: reading package-lock.json", "error", err)
 		}
-		if len(queries) > 0 {
-			return "package-lock.json", queries
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("vuln: reading package-lock.json", "error", err)
+		return "", nil, false
 	}
-
-	// Fall back to package.json (semver ranges, stripped to base version).
-	data, err = FS.ReadFile(filepath.Join(repoPath, "package.json"))
-	if err == nil {
-		queries, parseErr := parseNpmDeps(data)
-		if parseErr != nil {
-			slog.Warn("vuln: parsing package.json", "error", parseErr)
-			return "", nil
-		}
-		if len(queries) > 0 {
-			return "package.json", dropMembers(queries, npmWorkspaceMembers(repoPath))
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		slog.Warn("vuln: reading package.json", "error", err)
+	queries, parseErr := parseNpmLockDeps(data)
+	if parseErr != nil {
+		slog.Warn("vuln: parsing package-lock.json", "error", parseErr)
+		return "", nil, true
 	}
+	if len(queries) == 0 {
+		return "", nil, false
+	}
+	return "package-lock.json", queries, true
+}
 
-	return "", nil
+func loadSingleLockfile(repoPath, filename string, parse func([]byte) ([]PackageQuery, error)) (string, []PackageQuery) {
+	data, err := FS.ReadFile(filepath.Join(repoPath, filename))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("vuln: reading "+filename, "error", err)
+		}
+		return "", nil
+	}
+	queries, parseErr := parse(data)
+	if parseErr != nil {
+		slog.Warn("vuln: parsing "+filename, "error", parseErr)
+		return "", nil
+	}
+	if len(queries) == 0 {
+		return "", nil
+	}
+	return filename, queries
+}
+
+func loadMonorepoPnpmLock(repoPath, gitRoot string) (string, []PackageQuery) {
+	if gitRoot == "" || gitRoot == repoPath {
+		return "", nil
+	}
+	rel, err := filepath.Rel(gitRoot, repoPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", nil
+	}
+	data, readErr := FS.ReadFile(filepath.Join(gitRoot, "pnpm-lock.yaml"))
+	if readErr != nil {
+		return "", nil
+	}
+	queries, parseErr := parsePnpmLockDeps(data, filepath.ToSlash(rel))
+	if parseErr != nil {
+		slog.Warn("vuln: parsing root pnpm-lock.yaml", "error", parseErr)
+		return "", nil
+	}
+	if len(queries) == 0 {
+		return "", nil
+	}
+	return "package.json", queries
+}
+
+func loadPackageJSONQueries(repoPath string) (string, []PackageQuery) {
+	data, err := FS.ReadFile(filepath.Join(repoPath, "package.json"))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("vuln: reading package.json", "error", err)
+		}
+		return "", nil
+	}
+	queries, parseErr := parseNpmDeps(data)
+	if parseErr != nil {
+		slog.Warn("vuln: parsing package.json", "error", parseErr)
+		return "", nil
+	}
+	if len(queries) == 0 {
+		return "", nil
+	}
+	return "package.json", dropMembers(queries, npmWorkspaceMembers(repoPath))
 }
 
 // Metrics returns structured vulnerability data from the last Collect call.

@@ -237,20 +237,10 @@ func (f *SARIFFormatter) buildAutomationDetails() *sarifRunAutomation {
 // buildRules collects unique signal kinds into SARIF rule objects.
 // Returns the rules and a map from kind to rule index.
 func (f *SARIFFormatter) buildRules(signals []signal.RawSignal) ([]sarifRule, map[string]int, error) {
-	ruleIndex := make(map[string]int)
-	var rules []sarifRule
+	kinds := collectRuleKinds(signals, f.SARIFBaseline)
+	ruleIndex := make(map[string]int, len(kinds))
+	rules := make([]sarifRule, 0, len(kinds))
 
-	// Collect unique kinds in stable order.
-	var kinds []string
-	for _, sig := range signals {
-		if _, exists := ruleIndex[sig.Kind]; !exists {
-			ruleIndex[sig.Kind] = -1 // placeholder
-			kinds = append(kinds, sig.Kind)
-		}
-	}
-	slices.Sort(kinds)
-
-	// Build rules in sorted order and update index.
 	for i, kind := range kinds {
 		ruleIndex[kind] = i
 		props, err := ruleProperties(kind)
@@ -270,6 +260,32 @@ func (f *SARIFFormatter) buildRules(signals []signal.RawSignal) ([]sarifRule, ma
 	}
 
 	return rules, ruleIndex, nil
+}
+
+func collectRuleKinds(signals []signal.RawSignal, prevDoc *sarifDocument) []string {
+	seen := make(map[string]struct{}, len(signals))
+	var kinds []string
+	add := func(kind string) {
+		if kind == "" {
+			return
+		}
+		if _, exists := seen[kind]; !exists {
+			seen[kind] = struct{}{}
+			kinds = append(kinds, kind)
+		}
+	}
+	for _, sig := range signals {
+		add(sig.Kind)
+	}
+	if prevDoc != nil {
+		for _, run := range prevDoc.Runs {
+			for _, prev := range run.Results {
+				add(prev.RuleID)
+			}
+		}
+	}
+	slices.Sort(kinds)
+	return kinds
 }
 
 func (f *SARIFFormatter) buildResults(signals []signal.RawSignal, ruleIndex map[string]int) ([]sarifResult, error) {
@@ -381,7 +397,7 @@ func (f *SARIFFormatter) buildResults(signals []signal.RawSignal, ruleIndex map[
 		for _, r := range results {
 			currentFPs[r.PartialFingerprints["stringer/v1"]] = true
 		}
-		absentResults := f.buildAbsentResults(prevFingerprints, currentFPs)
+		absentResults := f.buildAbsentResults(prevFingerprints, currentFPs, ruleIndex)
 		results = append(results, absentResults...)
 	}
 
@@ -435,7 +451,7 @@ func extractFingerprints(doc *sarifDocument) map[string]bool {
 
 // buildAbsentResults creates placeholder results for fingerprints that existed
 // in the previous SARIF baseline but are absent from the current scan.
-func (f *SARIFFormatter) buildAbsentResults(prevFPs map[string]bool, currentFPs map[string]bool) []sarifResult {
+func (f *SARIFFormatter) buildAbsentResults(prevFPs map[string]bool, currentFPs map[string]bool, ruleIndex map[string]int) []sarifResult {
 	if f.SARIFBaseline == nil {
 		return nil
 	}
@@ -447,10 +463,11 @@ func (f *SARIFFormatter) buildAbsentResults(prevFPs map[string]bool, currentFPs 
 			if fp == "" || currentFPs[fp] {
 				continue
 			}
-			// Clone the previous result and mark as absent.
+			// Clone the previous result and mark as absent, remapping RuleIndex
+			// against the current run's rules table.
 			r := sarifResult{
 				RuleID:        prev.RuleID,
-				RuleIndex:     prev.RuleIndex,
+				RuleIndex:     ruleIndex[prev.RuleID],
 				Level:         prev.Level,
 				Rank:          prev.Rank,
 				BaselineState: "absent",
@@ -558,13 +575,30 @@ func ruleDescription(kind string) string {
 		"low-lottery-risk":      "File has concentrated code ownership",
 		"review-concentration":  "Code reviews concentrated among few reviewers",
 		"vuln":                  "Known vulnerability in dependency",
+		"vulnerable-dependency": "Known vulnerability in dependency",
 		"complexity":            "High cyclomatic complexity detected",
+		"complex-function":      "Function exceeds complexity threshold",
 		"deadcode":              "Potentially unused code detected",
+		"unused-function":       "Potentially unused function detected",
+		"unused-type":           "Potentially unused type detected",
+		"code-clone":            "Exact duplicated code block detected",
+		"near-clone":            "Near-duplicate code block detected",
+		"circular-dependency":   "Circular module dependency detected",
+		"high-coupling":         "Module imports exceed fan-out threshold",
 		"merge-conflict-marker": "Unresolved merge conflict marker in file",
 		"committed-secret":      "Potential secret committed to repository",
 		"large-binary":          "Large binary file committed to repository",
 		"mixed-line-endings":    "File has inconsistent line endings",
 		"stale-doc":             "Documentation may be outdated",
+		"doc-code-drift":        "Source changed without corresponding doc updates",
+		"broken-doc-link":       "Broken internal documentation link",
+		"github-issue":          "Open GitHub issue",
+		"github-pr":             "Open GitHub pull request",
+		"github-bug":            "Open GitHub bug issue",
+		"github-feature":        "Open GitHub feature request",
+		"github-review-todo":    "Actionable GitHub PR review comment",
+		"github-pr-approved":    "Approved GitHub PR awaiting merge",
+		"github-stale-issue":    "Stale GitHub issue",
 		"undocumented-route":    "API route without documentation",
 		"unimplemented-route":   "Documented API route without implementation",
 		"stale-api-version":     "API version with no recent changes",
@@ -607,11 +641,22 @@ func kindToCollector(kind string) string {
 		"large-file": "patterns", "missing-tests": "patterns", "low-test-ratio": "patterns",
 		"low-lottery-risk": "lotteryrisk", "review-concentration": "lotteryrisk",
 		"vuln":                  "vuln",
+		"vulnerable-dependency": "vuln",
 		"complexity":            "complexity",
+		"complex-function":      "complexity",
 		"deadcode":              "deadcode",
+		"unused-function":       "deadcode",
+		"unused-type":           "deadcode",
+		"code-clone":            "duplication",
+		"near-clone":            "duplication",
+		"circular-dependency":   "coupling",
+		"high-coupling":         "coupling",
 		"merge-conflict-marker": "githygiene", "committed-secret": "githygiene",
 		"large-binary": "githygiene", "mixed-line-endings": "githygiene",
-		"stale-doc":          "docstale",
+		"stale-doc": "docstale", "doc-code-drift": "docstale", "broken-doc-link": "docstale",
+		"github-issue": "github", "github-pr": "github", "github-bug": "github",
+		"github-feature": "github", "github-review-todo": "github",
+		"github-pr-approved": "github", "github-stale-issue": "github",
 		"undocumented-route": "apidrift", "unimplemented-route": "apidrift",
 		"stale-api-version": "apidrift",
 		"env-var-drift":     "configdrift", "dead-config-key": "configdrift",
