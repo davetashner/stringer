@@ -40,32 +40,38 @@ const lowTestRatioThreshold = 0.1
 // missingTestConfidence is the confidence score for missing-test signals.
 const missingTestConfidence = 0.3
 
+// e2eCoveredUIConfidence is the reduced confidence for UI components/routes in
+// repositories that have a Playwright/Cypress or *.e2e.* suite (issue #506).
+const e2eCoveredUIConfidence = 0.15
+
 // lowTestRatioConfidence is the confidence score for low-test-ratio signals.
 const lowTestRatioConfidence = 0.4
 
 // sourceExtensions defines the file extensions we consider as "source code"
 // for test-detection heuristics.
 var sourceExtensions = map[string]bool{
-	".go":    true,
-	".js":    true,
-	".ts":    true,
-	".jsx":   true,
-	".tsx":   true,
-	".py":    true,
-	".rb":    true,
-	".java":  true,
-	".cs":    true,
-	".rs":    true,
-	".cpp":   true,
-	".c":     true,
-	".h":     true,
-	".hpp":   true,
-	".swift": true,
-	".kt":    true,
-	".scala": true,
-	".php":   true,
-	".ex":    true,
-	".exs":   true,
+	".go":     true,
+	".js":     true,
+	".ts":     true,
+	".jsx":    true,
+	".tsx":    true,
+	".svelte": true,
+	".vue":    true,
+	".py":     true,
+	".rb":     true,
+	".java":   true,
+	".cs":     true,
+	".rs":     true,
+	".cpp":    true,
+	".c":      true,
+	".h":      true,
+	".hpp":    true,
+	".swift":  true,
+	".kt":     true,
+	".scala":  true,
+	".php":    true,
+	".ex":     true,
+	".exs":    true,
 }
 
 func init() {
@@ -162,8 +168,12 @@ func (c *PatternsCollector) Collect(ctx context.Context, repoPath string, opts s
 	}
 	var pending []testCandidate
 	index := newTestIndex()
+	hasE2E := hasE2EConfig(repoPath, opts.GitRoot)
 
 	err := walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(path, relPath string, _ os.DirEntry) error {
+		if !hasE2E && isE2ETestPath(relPath) {
+			hasE2E = true
+		}
 		// Skip binary files.
 		if isBinaryFile(path) {
 			return nil
@@ -257,16 +267,7 @@ func (c *PatternsCollector) Collect(ctx context.Context, repoPath string, opts s
 		if !cand.report {
 			continue
 		}
-		signals = append(signals, signal.RawSignal{
-			Source:      "patterns",
-			Kind:        "missing-tests",
-			FilePath:    cand.relPath,
-			Line:        0,
-			Title:       fmt.Sprintf("No test file found for %s", cand.relPath),
-			Description: "No corresponding test file was found using naming heuristics. Consider adding tests.",
-			Confidence:  missingTestConfidence,
-			Tags:        []string{"missing-tests"},
-		})
+		signals = append(signals, buildMissingTestSignal(cand.relPath, hasE2E))
 	}
 
 	// C3.3: Covered-to-source ratio per directory.
@@ -403,6 +404,25 @@ func enrichTimestamps(ctx context.Context, repoDir string, signals []signal.RawS
 		cache[fp] = cachedTime{t: t, ok: true}
 		signals[i].Timestamp = t
 	}
+}
+
+func buildMissingTestSignal(relPath string, hasE2E bool) signal.RawSignal {
+	sig := signal.RawSignal{
+		Source:      "patterns",
+		Kind:        "missing-tests",
+		FilePath:    relPath,
+		Line:        0,
+		Title:       fmt.Sprintf("No test file found for %s", relPath),
+		Description: "No corresponding test file was found using naming heuristics. Consider adding tests.",
+		Confidence:  missingTestConfidence,
+		Tags:        []string{"missing-tests"},
+	}
+	if hasE2E && isUIComponentPath(relPath) {
+		sig.Confidence = e2eCoveredUIConfidence
+		sig.Description = "No unit test file found; repository has an e2e suite that may cover this UI component."
+		sig.Tags = append(sig.Tags, "e2e-covered")
+	}
+	return sig
 }
 
 // Compile-time interface checks.

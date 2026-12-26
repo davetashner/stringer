@@ -141,10 +141,11 @@ func (c *GitlogCollector) Collect(ctx context.Context, repoPath string, opts sig
 	if err != nil {
 		return nil, fmt.Errorf("walking commits: %w", err)
 	}
+	generatedAttrs := loadGeneratedGitAttributes(gitRoot)
 	scope := newWorkspaceScope(repoPath, gitRoot, opts.WorkspaceMembers)
 	reverts := scope.filterSignals(cloneSignals(hist.reverts))
 	signals = append(signals, reverts...)
-	signals = append(signals, scope.filterSignals(buildChurnSignals(hist.fileChanges, hist.fileAuthors))...)
+	signals = append(signals, scope.filterSignals(buildChurnSignals(gitRoot, hist.fileChanges, hist.fileAuthors, generatedAttrs))...)
 
 	// Check context before stale-branch scan.
 	if err := ctx.Err(); err != nil {
@@ -161,9 +162,12 @@ func (c *GitlogCollector) Collect(ctx context.Context, repoPath string, opts sig
 		signals = append(signals, staleBranches...)
 	}
 
-	// Build metrics from all files (not just above-threshold).
+	// Build metrics from all non-generated files (not just above-threshold).
 	var churns []FileChurn
 	for path, count := range hist.fileChanges {
+		if isChurnGenerated(gitRoot, path, generatedAttrs) {
+			continue
+		}
 		authorCount := len(hist.fileAuthors[path])
 		churns = append(churns, FileChurn{
 			Path:        path,
@@ -358,12 +362,16 @@ func detectRevert(commit *object.Commit) (signal.RawSignal, bool) {
 }
 
 // buildChurnSignals converts per-file modification counts into signals for
-// files that exceed the churn threshold.
-func buildChurnSignals(fileChanges map[string]int, fileAuthors map[string]map[string]bool) []signal.RawSignal {
+// files that exceed the churn threshold, skipping files marked generated in
+// .gitattributes or carrying a generated-file header.
+func buildChurnSignals(gitRoot string, fileChanges map[string]int, fileAuthors map[string]map[string]bool, generatedAttrs []string) []signal.RawSignal {
 	var signals []signal.RawSignal
 
 	for filePath, count := range fileChanges {
 		if count < churnThreshold {
+			continue
+		}
+		if isChurnGenerated(gitRoot, filePath, generatedAttrs) {
 			continue
 		}
 

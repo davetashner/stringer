@@ -436,7 +436,7 @@ func TestSortedKeys_SortOrder(t *testing.T) {
 // --- buildChurnSignals edge case tests ---
 
 func TestBuildChurnSignals_EmptyMaps(t *testing.T) {
-	result := buildChurnSignals(map[string]int{}, map[string]map[string]bool{})
+	result := buildChurnSignals("", map[string]int{}, map[string]map[string]bool{}, nil)
 	assert.Empty(t, result, "empty maps should produce no signals")
 }
 
@@ -446,7 +446,7 @@ func TestBuildChurnSignals_AllBelowThreshold(t *testing.T) {
 		"a.go": {"Alice": true},
 		"b.go": {"Bob": true},
 	}
-	result := buildChurnSignals(changes, authors)
+	result := buildChurnSignals("", changes, authors, nil)
 	assert.Empty(t, result, "changes below threshold should produce no signals")
 }
 
@@ -455,7 +455,7 @@ func TestBuildChurnSignals_ExactThreshold(t *testing.T) {
 	authors := map[string]map[string]bool{
 		"at-threshold.go": {"Alice": true},
 	}
-	result := buildChurnSignals(changes, authors)
+	result := buildChurnSignals("", changes, authors, nil)
 	assert.Len(t, result, 1, "exactly at threshold should produce a signal")
 	assert.Equal(t, "churn", result[0].Kind)
 	assert.Equal(t, "at-threshold.go", result[0].FilePath)
@@ -467,7 +467,7 @@ func TestBuildChurnSignals_MultipleAuthors(t *testing.T) {
 	authors := map[string]map[string]bool{
 		"hot.go": {"Alice": true, "Bob": true, "Charlie": true},
 	}
-	result := buildChurnSignals(changes, authors)
+	result := buildChurnSignals("", changes, authors, nil)
 	require.Len(t, result, 1)
 	// Authors should be sorted.
 	assert.Contains(t, result[0].Description, "Alice, Bob, Charlie")
@@ -480,7 +480,7 @@ func TestBuildChurnSignals_SortedByFilePath(t *testing.T) {
 		"a.go": {"Bob": true},
 		"m.go": {"Charlie": true},
 	}
-	result := buildChurnSignals(changes, authors)
+	result := buildChurnSignals("", changes, authors, nil)
 	require.Len(t, result, 3)
 	assert.Equal(t, "a.go", result[0].FilePath)
 	assert.Equal(t, "m.go", result[1].FilePath)
