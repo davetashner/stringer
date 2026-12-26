@@ -163,7 +163,7 @@ type CollectorOpts struct {
 	DeadcodeMaxFiles int
 
 	// CouplingFanOutThreshold overrides the fan-out threshold for high-coupling
-	// signals. 0 uses default (10).
+	// signals. 0 uses default (15).
 	CouplingFanOutThreshold int
 
 	// CouplingMaxFiles overrides the file cap for the coupling collector.
@@ -205,6 +205,11 @@ type CollectorOpts struct {
 	// TestRatioMinFiles overrides the minimum number of source files a directory
 	// must contain before reporting a low-test-ratio signal. 0 uses default (3).
 	TestRatioMinFiles int
+
+	// IncludeIgnored disables automatic .gitignore skipping during file walks.
+	// Default false: gitignored files and directories (e.g. build/, dist/) are
+	// skipped when scanning inside a git repository.
+	IncludeIgnored bool
 }
 
 // ScanConfig holds the overall configuration for a scan operation.

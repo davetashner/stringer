@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"github.com/davetashner/stringer/internal/collector"
 	"github.com/davetashner/stringer/internal/gitcli"
@@ -162,42 +163,7 @@ func (c *PatternsCollector) Collect(ctx context.Context, repoPath string, opts s
 	var pending []testCandidate
 	index := newTestIndex()
 
-	err := FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil // skip unreadable entries
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		// Skip directories that match exclude patterns early.
-		if d.IsDir() {
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		// Skip excluded files.
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-
-		// Skip symlinks that resolve outside the repo tree.
-		if d.Type()&os.ModeSymlink != 0 && isSymlinkOutsideRepo(path, repoPath) {
-			return nil
-		}
-
-		// Apply include-pattern filtering if patterns are set.
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
-		}
-
+	err := walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(path, relPath string, _ os.DirEntry) error {
 		// Skip binary files.
 		if isBinaryFile(path) {
 			return nil
@@ -366,12 +332,9 @@ func (c *PatternsCollector) Collect(ctx context.Context, repoPath string, opts s
 		DirectoryTestRatios: dirRatios,
 	}
 
-	// Enrich signals with timestamps from git log.
-	gitRoot := opts.GitRoot
-	if gitRoot == "" {
-		gitRoot = repoPath
-	}
-	enrichTimestamps(ctx, gitRoot, signals)
+	// Enrich signals with timestamps from git log. Signal FilePaths are
+	// relative to repoPath, so git runs there.
+	enrichTimestamps(ctx, repoPath, signals)
 
 	return signals, nil
 }
@@ -386,6 +349,7 @@ func countLines(path string) (int, error) {
 
 	count := 0
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		count++
 	}
@@ -411,17 +375,32 @@ func (c *PatternsCollector) Metrics() any { return c.metrics }
 
 // enrichTimestamps sets the Timestamp field on signals that have a zero
 // timestamp by querying git for the most recent commit touching that path.
-// Errors are logged and silently skipped.
-func enrichTimestamps(ctx context.Context, gitRoot string, signals []signal.RawSignal) {
+// Results are cached per FilePath within the call so files with many signals
+// only invoke git once. Errors are logged and silently skipped.
+func enrichTimestamps(ctx context.Context, repoDir string, signals []signal.RawSignal) {
+	type cachedTime struct {
+		t  time.Time
+		ok bool
+	}
+	cache := make(map[string]cachedTime)
 	for i := range signals {
-		if !signals[i].Timestamp.IsZero() {
+		if !signals[i].Timestamp.IsZero() || signals[i].FilePath == "" {
 			continue
 		}
-		t, err := gitcli.LastCommitTime(ctx, gitRoot, signals[i].FilePath)
+		fp := signals[i].FilePath
+		if c, found := cache[fp]; found {
+			if c.ok {
+				signals[i].Timestamp = c.t
+			}
+			continue
+		}
+		t, err := gitcli.LastCommitTime(ctx, repoDir, fp)
 		if err != nil {
-			slog.Debug("enrichTimestamps: git log failed", "path", signals[i].FilePath, "error", err)
+			slog.Debug("enrichTimestamps: git log failed", "path", fp, "error", err)
+			cache[fp] = cachedTime{}
 			continue
 		}
+		cache[fp] = cachedTime{t: t, ok: true}
 		signals[i].Timestamp = t
 	}
 }

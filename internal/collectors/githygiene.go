@@ -199,11 +199,7 @@ func (c *GitHygieneCollector) Collect(ctx context.Context, repoPath string, opts
 	c.metrics = metrics
 
 	// Enrich signals with timestamps from git log.
-	gitRoot := opts.GitRoot
-	if gitRoot == "" {
-		gitRoot = repoPath
-	}
-	enrichTimestamps(ctx, gitRoot, signals)
+	enrichTimestamps(ctx, repoPath, signals)
 
 	return signals, nil
 }

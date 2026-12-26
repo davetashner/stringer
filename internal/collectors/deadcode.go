@@ -192,43 +192,13 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 	var fileCount int
 	hasEntryPoint := false
 
-	err := FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		if d.IsDir() {
-			if isEntryPointPath(relPath, true) {
-				hasEntryPoint = true
-			}
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-		if isEntryPointPath(relPath, false) {
+	err := walkRepoFiles(ctx, repoPath, opts, excludes, func(relPath string) {
+		if isEntryPointPath(relPath, true) {
 			hasEntryPoint = true
 		}
-
-		// Skip symlinks outside repo tree.
-		if d.Type()&os.ModeSymlink != 0 && isSymlinkOutsideRepo(path, repoPath) {
-			return nil
-		}
-
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
+	}, func(path, relPath string, _ os.DirEntry) error {
+		if isEntryPointPath(relPath, false) {
+			hasEntryPoint = true
 		}
 
 		ext := filepath.Ext(path)
@@ -374,11 +344,7 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 	}
 
 	// Enrich signals with timestamps from git log.
-	gitRoot := opts.GitRoot
-	if gitRoot == "" {
-		gitRoot = repoPath
-	}
-	enrichTimestamps(ctx, gitRoot, signals)
+	enrichTimestamps(ctx, repoPath, signals)
 
 	return signals, nil
 }

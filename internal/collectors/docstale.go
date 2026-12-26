@@ -90,34 +90,7 @@ func (c *DocStaleCollector) Collect(ctx context.Context, repoPath string, opts s
 	var docFiles []string
 	var signals []signal.RawSignal
 
-	err := FS.WalkDir(repoPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		relPath, relErr := relSlash(repoPath, path)
-		if relErr != nil {
-			return nil
-		}
-
-		if d.IsDir() {
-			if shouldExclude(relPath, excludes) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		if shouldExclude(relPath, excludes) {
-			return nil
-		}
-
-		if len(opts.IncludePatterns) > 0 && !matchesAny(relPath, opts.IncludePatterns) {
-			return nil
-		}
-
+	err := walkRepoFiles(ctx, repoPath, opts, excludes, nil, func(_, relPath string, _ os.DirEntry) error {
 		if !isDocFile(relPath) {
 			return nil
 		}
@@ -218,7 +191,7 @@ func (c *DocStaleCollector) Collect(ctx context.Context, repoPath string, opts s
 	c.metrics = metrics
 
 	// Enrich timestamps from git log.
-	enrichTimestamps(ctx, gitRoot, signals)
+	enrichTimestamps(ctx, repoPath, signals)
 
 	return signals, nil
 }

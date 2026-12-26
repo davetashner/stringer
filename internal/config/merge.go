@@ -153,6 +153,9 @@ func Merge(fileCfg *Config, cliCfg signal.ScanConfig) signal.ScanConfig {
 			if co.TestRatioMinFiles == 0 && fc.TestRatioMinFiles > 0 {
 				co.TestRatioMinFiles = fc.TestRatioMinFiles
 			}
+			if !co.IncludeIgnored && fc.IncludeIgnored != nil && *fc.IncludeIgnored {
+				co.IncludeIgnored = true
+			}
 			result.CollectorOpts[name] = co
 		}
 	}
