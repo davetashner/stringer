@@ -80,6 +80,12 @@ def check_repo(base: dict, res: dict) -> tuple:
         problems.append(f"stringer scan exited {s['scan_exit']} (see scan.stderr)")
     if s.get("scan_stderr", {}).get("panics"):
         problems.append("scan.stderr mentions a panic")
+    dirty = s.get("dirty_files") or []
+    if dirty:
+        problems.append(f"scan dirtied the target working tree ({len(dirty)} entries: {', '.join(dirty[:5])})")
+    ignored_paths = s.get("ignored_signal_paths") or []
+    if ignored_paths:
+        problems.append(f"scan emitted signals for gitignored files ({len(ignored_paths)}: {', '.join(ignored_paths[:5])})")
     ignored_map = base.get("ignored_kinds", DEFAULT_IGNORED_KINDS)
     perf = {**DEFAULT_PERF, **base.get("perf", {})}
     bcol, rcol = base["collectors"], res["collectors"]

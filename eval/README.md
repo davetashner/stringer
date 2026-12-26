@@ -113,6 +113,7 @@ What is compared, and what is not:
 | lotteryrisk is compared | Recency decay scales every commit's weight by the same factor as time passes, so ownership shares, and the signal count, do not change with the date. `GITHUB_TOKEN` is unset for the scan so review analysis stays off. |
 | Confidence is not compared | TODO recency boosts and churn co-location boosts depend on the date. |
 | Counts must match exactly | The inputs are pinned. A collector entry can carry `"tolerance": N` to allow an absolute difference of N. |
+| Zero side-effects & gitignore invariants | Every scan must leave `git status --porcelain` clean (`dirty_files == []`, no untracked `.stringer/` writes) and emit zero signals for untracked `.gitignore`-d paths (`ignored_signal_paths == []`). |
 | Durations use generous ceilings | A collector fails only above `perf.max_seconds` (60 s), or above both `perf.max_ratio` (10x) times its baseline and `perf.ratio_floor_seconds` (5 s). |
 
 Run it locally (about 15 seconds on an M-series laptop):

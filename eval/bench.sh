@@ -154,8 +154,9 @@ for target in "${TARGETS[@]}"; do
     fi
 
     python3 - "$dir" "$target" "$sha" "$sha_date" "$files" "$BIN_VERSION" "$DEPTH" <<'PY'
-import json, re, sys, collections, os
+import json, re, sys, collections, os, subprocess
 d, target, sha, sha_date, files, version, depth = sys.argv[1:8]
+repo_dir = os.path.join(d, "repo")
 m = {}
 for line in open(os.path.join(d, "measure.txt")):
     k, v = line.strip().split("=", 1)
@@ -164,6 +165,9 @@ summary = {
     "repo": target, "sha": sha, "sha_date": sha_date, "files": int(files),
     "stringer": version, "clone_depth": int(depth), **m,
 }
+dirty = subprocess.run(["git", "-C", repo_dir, "status", "--porcelain"],
+                       capture_output=True, text=True).stdout.splitlines()
+summary["dirty_files"] = [line for line in dirty if line.strip()]
 try:
     data = json.load(open(os.path.join(d, "scan.json")))
     sigs = data.get("signals") or []
@@ -181,6 +185,21 @@ try:
         "low_lt_0.5": sum(c < 0.5 for c in conf),
     }
     summary["collectors_ran"] = data.get("metadata", {}).get("collectors", [])
+    # Verify no signal targets an untracked .gitignore-d file.
+    tracked = set(subprocess.run(["git", "-C", repo_dir, "ls-files"],
+                                 capture_output=True, text=True).stdout.splitlines())
+    untracked_paths = sorted({
+        s.get("FilePath", "") for s in sigs
+        if s.get("FilePath") and s.get("FilePath") not in tracked
+        and os.path.exists(os.path.join(repo_dir, s.get("FilePath")))
+    })
+    if untracked_paths:
+        ig = subprocess.run(["git", "-C", repo_dir, "check-ignore", "--stdin"],
+                            input="\n".join(untracked_paths) + "\n",
+                            capture_output=True, text=True)
+        summary["ignored_signal_paths"] = [p for p in ig.stdout.splitlines() if p.strip()]
+    else:
+        summary["ignored_signal_paths"] = []
 except Exception as e:  # noqa: BLE001
     summary["scan_parse_error"] = str(e)
 # Per-collector durations and counts from the report header.
