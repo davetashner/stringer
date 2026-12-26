@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/davetashner/stringer/internal/collector"
+	"github.com/davetashner/stringer/internal/config"
 	"github.com/davetashner/stringer/internal/signal"
 )
 
@@ -138,5 +139,43 @@ func applyFlagOverrides(cfg *signal.ScanConfig, flags flagOverrides) {
 func ensureOpts(cfg *signal.ScanConfig) {
 	if cfg.CollectorOpts == nil {
 		cfg.CollectorOpts = make(map[string]signal.CollectorOpts)
+	}
+}
+
+// setGitRootOpts populates GitRoot on every registered collector's options when
+// scanning a subdirectory of a git repository.
+func setGitRootOpts(cfg *signal.ScanConfig, absPath, gitRoot string) {
+	if gitRoot == "" || gitRoot == absPath {
+		return
+	}
+	ensureOpts(cfg)
+	for _, name := range collector.List() {
+		co := cfg.CollectorOpts[name]
+		co.GitRoot = gitRoot
+		cfg.CollectorOpts[name] = co
+	}
+}
+
+// filterDisabledCollectors removes collectors explicitly disabled in fileCfg
+// when the caller did not specify an explicit collector list.
+func filterDisabledCollectors(cfg *signal.ScanConfig, fileCfg *config.Config) {
+	if fileCfg == nil || len(fileCfg.Collectors) == 0 || len(cfg.Collectors) > 0 {
+		return
+	}
+	hasDisabled := false
+	for _, cc := range fileCfg.Collectors {
+		if cc.Enabled != nil && !*cc.Enabled {
+			hasDisabled = true
+			break
+		}
+	}
+	if !hasDisabled {
+		return
+	}
+	for _, name := range collector.List() {
+		if fc, ok := fileCfg.Collectors[name]; ok && fc.Enabled != nil && !*fc.Enabled {
+			continue
+		}
+		cfg.Collectors = append(cfg.Collectors, name)
 	}
 }

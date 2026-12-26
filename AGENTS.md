@@ -103,7 +103,7 @@ stringer/
 │   │   └── log.go              # slog-based logging helpers
 │   ├── mcpserver/          # MCP server for AI agent integration
 │   │   ├── server.go           # Server creation and lifecycle
-│   │   ├── tools.go            # Tool handlers: scan, report, context, docs
+│   │   ├── tools.go            # Tool handlers: scan (with exclude, exclude_collectors, paths, no_baseline, baseline filtering, co-location boost), report (with exclude/paths/history), context, docs
 │   │   └── resolve.go          # Path resolution and input parsing
 │   ├── output/             # Output formatters
 │   │   ├── formatter.go        # Formatter interface and registry

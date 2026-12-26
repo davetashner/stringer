@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +38,9 @@ var (
 	reportNoLLM             bool
 	reportWorkspace         string
 	reportNoWorkspaces      bool
+	reportExclude           []string
+	reportIncludeDemoPaths  bool
+	reportIncludeIgnored    bool
 )
 
 // reportCmd is the subcommand for generating a repository health report.
@@ -67,6 +69,9 @@ func init() {
 	reportCmd.Flags().BoolVar(&reportNoLLM, "no-llm", false, "skip LLM clustering pass (noop for MVP)")
 	reportCmd.Flags().StringVar(&reportWorkspace, "workspace", "", "report only named workspace(s) (comma-separated)")
 	reportCmd.Flags().BoolVar(&reportNoWorkspaces, "no-workspaces", false, "disable monorepo auto-detection, scan root as single directory")
+	reportCmd.Flags().StringSliceVarP(&reportExclude, "exclude", "e", nil, "glob patterns to exclude from scanning (e.g. \"tests/**,docs/**\")")
+	reportCmd.Flags().BoolVar(&reportIncludeDemoPaths, "include-demo-paths", false, "include demo/example/tutorial paths in noise-prone signals")
+	reportCmd.Flags().BoolVar(&reportIncludeIgnored, "include-ignored", false, "scan files ignored by .gitignore (skipped by default)")
 }
 
 func runReport(cmd *cobra.Command, args []string) error {
@@ -75,42 +80,15 @@ func runReport(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("stringer: unsupported report format %q (supported: json, html-dir)", reportFormat)
 	}
 
-	// 1. Parse path argument.
+	// 1. Parse path argument and find git root.
 	repoPath := "."
 	if len(args) > 0 {
 		repoPath = args[0]
 	}
 
-	absPath, err := cmdFS.Abs(repoPath)
+	absPath, gitRoot, err := resolveScanPath(repoPath)
 	if err != nil {
-		return fmt.Errorf("stringer: cannot resolve path %q (%v)", repoPath, err)
-	}
-
-	absPath, err = cmdFS.EvalSymlinks(absPath)
-	if err != nil {
-		return fmt.Errorf("stringer: cannot resolve path %q (%v)", repoPath, err)
-	}
-
-	info, err := cmdFS.Stat(absPath)
-	if err != nil {
-		return fmt.Errorf("stringer: path %q does not exist", repoPath)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("stringer: %q is not a directory", repoPath)
-	}
-
-	// Walk up to find .git root for subdirectory scans.
-	gitRoot := absPath
-	for {
-		if _, err := cmdFS.Stat(filepath.Join(gitRoot, ".git")); err == nil {
-			break
-		}
-		parent := filepath.Dir(gitRoot)
-		if parent == gitRoot {
-			gitRoot = absPath
-			break
-		}
-		gitRoot = parent
+		return err
 	}
 
 	// 2. Detect workspaces.
@@ -135,7 +113,7 @@ func runReport(cmd *cobra.Command, args []string) error {
 				collectors[i] = strings.TrimSpace(collectors[i])
 			}
 		}
-		collectors = applyReportCollectorExclusions(collectors, reportExcludeCollectors)
+		collectors = applyCollectorExclusions(collectors, reportExcludeCollectors)
 
 		fileCfg, err := config.LoadEffective(wsPath)
 		if err != nil {
@@ -146,30 +124,24 @@ func runReport(cmd *cobra.Command, args []string) error {
 		}
 
 		scanCfg := signal.ScanConfig{
-			RepoPath:   wsPath,
-			Collectors: collectors,
-			NoLLM:      reportNoLLM,
+			RepoPath:        wsPath,
+			Collectors:      collectors,
+			NoLLM:           reportNoLLM,
+			ExcludePatterns: reportExclude,
 		}
 		scanCfg = config.Merge(fileCfg, scanCfg)
-
-		if gitRoot != wsPath {
-			if scanCfg.CollectorOpts == nil {
-				scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-			}
-			for _, name := range []string{"todos", "gitlog", "lotteryrisk"} {
-				co := scanCfg.CollectorOpts[name]
-				co.GitRoot = gitRoot
-				scanCfg.CollectorOpts[name] = co
-			}
-		}
+		setGitRootOpts(&scanCfg, wsPath, gitRoot)
+		filterDisabledCollectors(&scanCfg, fileCfg)
 
 		applyFlagOverrides(&scanCfg, flagOverrides{
 			GitDepth:         reportGitDepth,
 			GitSince:         reportGitSince,
 			Anonymize:        reportAnonymize,
 			AnonymizeChanged: cmd.Flags().Changed("anonymize"),
+			IncludeDemoPaths: reportIncludeDemoPaths,
 			CollectorTimeout: reportCollectorTimeout,
 			Paths:            reportPaths,
+			IncludeIgnored:   reportIncludeIgnored,
 		})
 		applyWorkspaceMembers(&scanCfg, ws, gitRoot)
 
@@ -208,6 +180,9 @@ func runReport(cmd *cobra.Command, args []string) error {
 			result.Metrics[k] = v
 		}
 	}
+
+	// 3b. Cross-signal confidence enrichment so report matches scan.
+	pipeline.BoostColocatedSignals(result.Signals)
 
 	// 4. Load scan history for trend section.
 	loadAndInjectHistory(absPath, result)
@@ -366,29 +341,4 @@ func resolveSections(filter []string, w interface{ Write([]byte) (int, error) })
 		names = append(names, name)
 	}
 	return names
-}
-
-// applyReportCollectorExclusions removes excluded collectors from the include list.
-// If include is empty, it starts from the full registry (collector.List()).
-func applyReportCollectorExclusions(include []string, exclude string) []string {
-	if exclude == "" {
-		return include
-	}
-	skip := make(map[string]bool)
-	for _, name := range strings.Split(exclude, ",") {
-		name = strings.TrimSpace(name)
-		if name != "" {
-			skip[name] = true
-		}
-	}
-	if len(include) == 0 {
-		include = collector.List()
-	}
-	var result []string
-	for _, name := range include {
-		if !skip[name] {
-			result = append(result, name)
-		}
-	}
-	return result
 }

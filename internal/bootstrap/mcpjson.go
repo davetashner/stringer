@@ -52,6 +52,9 @@ func GenerateMCPConfig(repoPath string) (Action, error) {
 			return Action{}, fmt.Errorf("parsing .mcp.json: %w", jsonErr)
 		}
 
+		if cfg.MCPServers == nil {
+			cfg.MCPServers = map[string]json.RawMessage{}
+		}
 		if _, ok := cfg.MCPServers["stringer"]; ok {
 			return Action{
 				File:        ".mcp.json",

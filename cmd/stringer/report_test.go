@@ -46,6 +46,9 @@ func resetReportFlags() {
 	// Reset slices AFTER VisitAll — pflag's StringSlice.Set("[]") appends a
 	// literal "[]" entry rather than clearing.
 	reportPaths = nil
+	reportExclude = nil
+	reportIncludeDemoPaths = false
+	reportIncludeIgnored = false
 }
 
 func TestReportCmd_Exists(t *testing.T) {
@@ -413,39 +416,55 @@ func TestRenderReportJSON_EmptyResult(t *testing.T) {
 
 func TestApplyReportCollectorExclusions_EmptyExclude(t *testing.T) {
 	include := []string{"todos", "gitlog"}
-	result := applyReportCollectorExclusions(include, "")
+	result := applyCollectorExclusions(include, "")
 	assert.Equal(t, []string{"todos", "gitlog"}, result)
 }
 
 func TestApplyReportCollectorExclusions_EmptyInclude(t *testing.T) {
 	// When include is empty, starts from collector.List() and removes excluded.
-	result := applyReportCollectorExclusions(nil, "github")
+	result := applyCollectorExclusions(nil, "github")
 	assert.NotContains(t, result, "github")
 	assert.Greater(t, len(result), 0)
 }
 
 func TestApplyReportCollectorExclusions_ExcludeFromInclude(t *testing.T) {
 	include := []string{"todos", "gitlog", "patterns"}
-	result := applyReportCollectorExclusions(include, "gitlog")
+	result := applyCollectorExclusions(include, "gitlog")
 	assert.Equal(t, []string{"todos", "patterns"}, result)
 }
 
 func TestApplyReportCollectorExclusions_MultipleExcludes(t *testing.T) {
 	include := []string{"todos", "gitlog", "patterns"}
-	result := applyReportCollectorExclusions(include, "gitlog,patterns")
+	result := applyCollectorExclusions(include, "gitlog,patterns")
 	assert.Equal(t, []string{"todos"}, result)
 }
 
 func TestApplyReportCollectorExclusions_WhitespaceHandling(t *testing.T) {
 	include := []string{"todos", "gitlog"}
-	result := applyReportCollectorExclusions(include, " gitlog , ")
+	result := applyCollectorExclusions(include, " gitlog , ")
 	assert.Equal(t, []string{"todos"}, result)
 }
 
 func TestApplyReportCollectorExclusions_ExcludeAll(t *testing.T) {
 	include := []string{"todos"}
-	result := applyReportCollectorExclusions(include, "todos")
+	result := applyCollectorExclusions(include, "todos")
 	assert.Empty(t, result)
+}
+
+func TestReportCmd_ExcludeFlag(t *testing.T) {
+	resetReportFlags()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "gen"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "gen", "skip.go"), []byte("package gen\n// TODO: ignored\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "keep.go"), []byte("package main\n// TODO: kept\n"), 0o600))
+
+	cmd, stdout, _ := newTestCmd()
+	cmd.SetArgs([]string{"report", dir, "-e", "gen/**", "-c", "todos", "--format", "json", "--quiet"})
+	require.NoError(t, cmd.Execute())
+
+	var res report.ReportJSON
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &res))
+	assert.Equal(t, 1, res.Signals.Total)
 }
 
 // -----------------------------------------------------------------------

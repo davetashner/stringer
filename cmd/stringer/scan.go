@@ -459,23 +459,7 @@ func loadScanConfig(cmd *cobra.Command, absPath, gitRoot string) (signal.ScanCon
 
 	// Merge file config into CLI config.
 	scanCfg = config.Merge(fileCfg, scanCfg)
-
-	// Set GitRoot on all collector opts so collectors can open the git repo
-	// even when scanning a subdirectory. Use the full registry rather than a
-	// hardcoded subset so that any collector that reads opts.GitRoot (todos,
-	// gitlog, lotteryrisk, apidrift, patterns, githygiene, configdrift,
-	// coupling, github, …) receives the correct root without needing to be
-	// listed here explicitly.
-	if gitRoot != absPath {
-		if scanCfg.CollectorOpts == nil {
-			scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-		}
-		for _, name := range collector.List() {
-			co := scanCfg.CollectorOpts[name]
-			co.GitRoot = gitRoot
-			scanCfg.CollectorOpts[name] = co
-		}
-	}
+	setGitRootOpts(&scanCfg, absPath, gitRoot)
 
 	// Apply default format if neither CLI nor file config specified one.
 	// If -o flag has a recognized extension, infer the format from it.
@@ -488,23 +472,7 @@ func loadScanConfig(cmd *cobra.Command, absPath, gitRoot string) (signal.ScanCon
 	}
 
 	// Filter disabled collectors from file config.
-	if len(fileCfg.Collectors) > 0 && len(scanCfg.Collectors) == 0 {
-		for name, cc := range fileCfg.Collectors {
-			if cc.Enabled != nil && !*cc.Enabled {
-				if scanCfg.Collectors == nil {
-					all := collector.List()
-					for _, c := range all {
-						if fc, ok := fileCfg.Collectors[c]; ok && fc.Enabled != nil && !*fc.Enabled {
-							continue
-						}
-						scanCfg.Collectors = append(scanCfg.Collectors, c)
-					}
-					_ = name // used in loop above
-					break
-				}
-			}
-		}
-	}
+	filterDisabledCollectors(&scanCfg, fileCfg)
 
 	// Validate format after merge.
 	if _, err := output.GetFormatter(scanCfg.OutputFormat); err != nil {
