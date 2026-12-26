@@ -79,8 +79,11 @@ func WithBaseURL(baseURL string) AnthropicOption {
 // It returns an error if no API key is available (neither via option nor env).
 func NewAnthropicProvider(opts ...AnthropicOption) (*AnthropicProvider, error) {
 	cfg := anthropicConfig{
-		model:      defaultAnthropicModel,
+		model:      os.Getenv("ANTHROPIC_MODEL"),
 		maxRetries: defaultMaxRetries,
+	}
+	if cfg.model == "" {
+		cfg.model = defaultAnthropicModel
 	}
 	for _, o := range opts {
 		o(&cfg)

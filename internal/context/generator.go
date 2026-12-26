@@ -197,6 +197,8 @@ func lastPathElement(path string) string {
 // formatKindLabel converts a kind string to a human-readable label.
 func formatKindLabel(kind string) string {
 	switch kind {
+	case "":
+		return "Other"
 	case "todo":
 		return "TODOs"
 	case "fixme":
@@ -207,10 +209,14 @@ func formatKindLabel(kind string) string {
 		return "Bugs"
 	case "churn":
 		return "Churn Hotspots"
-	case "large_file":
+	case "large_file", "large-file":
 		return "Large Files"
-	case "lottery_risk":
+	case "lottery_risk", "low-lottery-risk":
 		return "Lottery Risk"
+	case "complex-function":
+		return "Complex Functions"
+	case "vulnerable-dependency":
+		return "Vulnerable Dependencies"
 	default:
 		return strings.ToUpper(kind[:1]) + kind[1:]
 	}
