@@ -9,7 +9,9 @@ import (
 	"html/template"
 	"io"
 	"path"
+	"regexp"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -147,11 +149,24 @@ func buildCollectorDist(groups map[string][]signal.RawSignal, names []string) []
 	return dist
 }
 
+var churnCountRe = regexp.MustCompile(`(\d+)\s+(?:commits?|times?)\b`)
+
+func parseChurnCount(s signal.RawSignal) int {
+	for _, txt := range []string{s.Title, s.Description} {
+		if m := churnCountRe.FindStringSubmatch(txt); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 1
+}
+
 func buildChurnEntries(signals []signal.RawSignal) []churnEntry {
 	counts := make(map[string]int)
 	for _, s := range signals {
 		if s.Source == "gitlog" && s.Kind == "churn" && s.FilePath != "" {
-			counts[s.FilePath]++
+			counts[s.FilePath] += parseChurnCount(s)
 		}
 	}
 	if len(counts) == 0 {
@@ -254,14 +269,12 @@ func buildSignalRows(signals []signal.RawSignal) []signalRow {
 
 // hasMultipleWorkspaces returns true if signals come from more than one workspace.
 func hasMultipleWorkspaces(signals []signal.RawSignal) bool {
-	seen := ""
-	for _, s := range signals {
-		ws := s.Workspace
-		if seen == "" {
-			seen = ws
-			continue
-		}
-		if ws != seen {
+	if len(signals) < 2 {
+		return false
+	}
+	first := signals[0].Workspace
+	for _, s := range signals[1:] {
+		if s.Workspace != first {
 			return true
 		}
 	}

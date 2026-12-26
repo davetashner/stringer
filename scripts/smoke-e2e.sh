@@ -25,7 +25,7 @@ echo "== stringer version"
 "$bin" version
 
 echo "== stringer scan (json)"
-"$bin" scan "$repo" -f json -x "$exclude" -o "$out/scan.json" ||
+"$bin" scan "$repo" --strict -f json -x "$exclude" -o "$out/scan.json" ||
   fail "stringer scan exited non-zero"
 jq -e '.signals | type == "array"' "$out/scan.json" >/dev/null ||
   fail "scan output is not valid JSON with a signals array"
@@ -33,10 +33,12 @@ jq -e '.signals | type == "array"' "$out/scan.json" >/dev/null ||
 echo "Signals per collector:"
 jq -r '.signals | group_by(.Source) | map("  \(.[0].Source): \(length)") | .[]' "$out/scan.json"
 
-# Collectors that must find something in the stringer repo: todos and
-# complexity walk files; gitlog walks history via go-git (churn in the last
-# 90 days); lotteryrisk shells out to git blame/log.
-for src in todos complexity gitlog lotteryrisk; do
+# Collectors that always find signals in the stringer repo regardless of the
+# calendar: todos and complexity walk files; lotteryrisk shells out to git
+# blame/log. gitlog's churn window is 90 days relative to today, so on a quiet
+# repo it can legitimately emit 0 signals; --strict above guarantees gitlog ran
+# via go-git without error.
+for src in todos complexity lotteryrisk; do
   n=$(jq --arg s "$src" '[.signals[] | select(.Source == $s)] | length' "$out/scan.json")
   [ "$n" -gt 0 ] || fail "expected signals from $src, got 0"
 done
