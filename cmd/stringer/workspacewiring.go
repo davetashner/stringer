@@ -29,9 +29,9 @@ type workspaceEntry struct {
 	Members []string
 }
 
-// workspaceScopedCollectors read repository-wide git history and need the
-// workspace layout to scope their signals to one workspace.
-var workspaceScopedCollectors = []string{"gitlog", "lotteryrisk"}
+// workspaceScopedCollectors read repository-wide git history or remote
+// metadata and need the workspace layout to emit repo-wide signals once.
+var workspaceScopedCollectors = []string{"gitlog", "lotteryrisk", "github"}
 
 // resolveWorkspaces determines the list of workspace entries to scan based on
 // auto-detection results and CLI flags. When noWorkspaces is true or no layout

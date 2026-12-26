@@ -61,6 +61,11 @@ func csharpNeverDead(name string, lines []string, idx int) bool {
 	if csharpNeverDeadNames[name] {
 		return true
 	}
+	// Static extension-method container classes (e.g. HostEnvironmentExtensions)
+	// are called via `this T` receiver syntax and never referenced by class name.
+	if idx >= 0 && idx < len(lines) && strings.HasSuffix(name, "Extensions") && strings.Contains(lines[idx], "static class") {
+		return true
+	}
 	for j := idx - 1; j >= 0 && j >= idx-csharpAttrLookback; j-- {
 		trimmed := strings.TrimSpace(lines[j])
 		switch {

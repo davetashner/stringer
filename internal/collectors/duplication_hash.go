@@ -36,8 +36,9 @@ type cloneGroup struct {
 	NearClone bool            // true if detected via Type 2 normalization
 }
 
-// commentLineRe matches lines that are purely single-line comments.
-var commentLineRe = regexp.MustCompile(`^\s*(?://|#|/\*|\*/|\*\s|--)\s*`)
+// commentLineRe matches lines that are purely single-line comments or
+// block-comment continuation lines (including bare "*" lines in license headers).
+var commentLineRe = regexp.MustCompile(`^\s*(?://|#|/\*|\*/|\*(?:\s|$)|--)\s*`)
 
 // importLineRe matches import/include/require/using statements.
 var importLineRe = regexp.MustCompile(`(?i)^\s*(?:import\s|from\s\S+\s+import|require\s*\(|include\s|using\s|#include\s|use\s)`)
@@ -77,13 +78,27 @@ type normalizedLine struct {
 	origLine int // 1-based
 }
 
-// normalizeType1 strips whitespace, skips blank lines, comment-only lines,
+// normalizeType1 strips whitespace, skips blank lines, comment-only lines
+// (including multi-line /* ... */ block comments such as license headers),
 // and import lines. Returns normalized lines with original line numbers.
 func normalizeType1(lines []string) []normalizedLine {
 	result := make([]normalizedLine, 0, len(lines)/2)
+	inBlockComment := false
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
+			continue
+		}
+		if inBlockComment {
+			if strings.Contains(trimmed, "*/") {
+				inBlockComment = false
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "/*") {
+			if !strings.Contains(trimmed[2:], "*/") {
+				inBlockComment = true
+			}
 			continue
 		}
 		if commentLineRe.MatchString(line) {

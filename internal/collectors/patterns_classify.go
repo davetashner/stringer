@@ -146,11 +146,13 @@ func isUnderTestRoot(relPath string, testRoots []string) bool {
 // case-insensitively at any depth so that tests/, src/test/, __tests__/ and
 // Swift's Tests/ are all recognised.
 var testOnlyDirSegments = map[string]bool{
-	"tests":     true,
-	"test":      true,
-	"spec":      true,
-	"__tests__": true,
-	"benches":   true,
+	"tests":         true,
+	"test":          true,
+	"spec":          true,
+	"__tests__":     true,
+	"benches":       true,
+	"e2e":           true,
+	"runtime-tests": true,
 }
 
 // isTestOnlyDir returns true if relPath sits under a test-only directory at

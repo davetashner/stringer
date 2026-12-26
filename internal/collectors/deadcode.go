@@ -202,6 +202,11 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 		}
 
 		ext := filepath.Ext(path)
+		// Ambient TypeScript declaration files (.d.ts) describe external APIs
+		// and are not dead code.
+		if strings.HasSuffix(strings.ToLower(relPath), ".d.ts") {
+			return nil
+		}
 		// Must be a supported language (has either function or type patterns).
 		if extToSpec[ext] == nil && typePatterns[ext] == nil {
 			return nil

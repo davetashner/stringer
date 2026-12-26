@@ -408,12 +408,14 @@ var secretTemplateSuffixes = []string{
 var secretTestDirs = map[string]bool{
 	"test": true, "tests": true, "__tests__": true, "spec": true, "specs": true,
 	"testdata": true, "fixtures": true, "fixture": true, "testing": true,
+	"e2e": true, "runtime-tests": true, "integration-tests": true, "integration_test": true,
 }
 
 // secretPlaceholderMarkers are substrings that mark a value as a template
 // placeholder or format-string interpolation rather than a real credential.
 var secretPlaceholderMarkers = []string{
 	"{{", "${", "%(", "%s", "<your", "changeme", "example", "placeholder", "xxx", "...",
+	"not-a-real", "not_a_real", "notareal",
 }
 
 // secretFakeWords are tokens that, when a value consists of nothing else,
@@ -569,7 +571,9 @@ func (sc *secretScanContext) trackDocstring(trimmed string) {
 }
 
 // isPlaceholderSecretValue reports whether a value is a template
-// placeholder ("{{ secret }}", "${SECRET}", "<your-key>", "changeme").
+// placeholder ("{{ secret }}", "${SECRET}", "<your-key>", "changeme"),
+// repeated dummy segments ("old-old-old-old"), or sequential placeholder
+// runs ("abcd-efgh-ijkl-mnop", "1234-5678-9012").
 func isPlaceholderSecretValue(value string) bool {
 	lower := strings.ToLower(value)
 	for _, m := range secretPlaceholderMarkers {
@@ -577,7 +581,48 @@ func isPlaceholderSecretValue(value string) bool {
 			return true
 		}
 	}
-	return false
+	return isRepeatedOrSequentialSecret(lower)
+}
+
+// isRepeatedOrSequentialSecret detects synthetic placeholder patterns common in
+// test fixtures: identical dash/underscore-separated tokens ("old-old-old-old")
+// or strictly sequential ASCII letter/digit runs ("abcd-efgh-ijkl-mnop").
+func isRepeatedOrSequentialSecret(lower string) bool {
+	return hasRepeatedSegments(lower) || isSequentialAlnum(lower)
+}
+
+func hasRepeatedSegments(lower string) bool {
+	parts := strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '-' || r == '_' || r == ' '
+	})
+	if len(parts) < 3 {
+		return false
+	}
+	for _, p := range parts[1:] {
+		if p != parts[0] {
+			return false
+		}
+	}
+	return true
+}
+
+func isSequentialAlnum(lower string) bool {
+	alnum := make([]byte, 0, len(lower))
+	for i := 0; i < len(lower); i++ {
+		c := lower[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			alnum = append(alnum, c)
+		}
+	}
+	if len(alnum) < 8 {
+		return false
+	}
+	for i := 1; i < len(alnum); i++ {
+		if alnum[i] != alnum[i-1]+1 {
+			return false
+		}
+	}
+	return true
 }
 
 // isFakeSecretValue reports whether a value is an obvious fixture value:

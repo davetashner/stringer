@@ -232,12 +232,16 @@ var langSpecs = []langSpec{
 			`(?:^\s*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\()` +
 				`|(?:^\s*(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[^=])\s*=>)` +
 				`|(?:^\s*(?:async\s+)?(\w+)\s*\([^)]*\)\s*\{)`),
+		funcReject: regexp.MustCompile(
+			`^\s*(?:if|else|for|while|switch|catch|with|return|throw|new|await|yield|typeof|delete|void|case|do|super|import)\b`),
 		endMode: endBraceDepth,
 	},
 	{
 		extensions: []string{".java"},
 		funcStart: regexp.MustCompile(
 			`^\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native)\s+)*\w[\w<>\[\],\s]*\s+(\w+)\s*\(`),
+		funcReject: regexp.MustCompile(
+			`^\s*(?:if|else|for|while|switch|catch|synchronized|try|return|throw|new|assert|case|do)\b`),
 		endMode: endBraceDepth,
 	},
 	{

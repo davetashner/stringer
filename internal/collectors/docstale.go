@@ -297,16 +297,25 @@ func detectDocCodeDrift(commits []gitcli.NumstatCommit, docFiles []string, repoP
 	}
 
 	for _, commit := range commits {
-		for _, file := range commit.Files {
-			fileSlash := filepath.ToSlash(file)
-			for i, pair := range pairs {
-				srcPrefix := filepath.ToSlash(pair.sourceDir)
-				if srcPrefix == "." || strings.HasPrefix(fileSlash, srcPrefix+"/") || fileSlash == srcPrefix {
-					pairCounts[i].sourceCommits++
+		for i, pair := range pairs {
+			srcPrefix := filepath.ToSlash(pair.sourceDir)
+			docSlash := filepath.ToSlash(pair.docFile)
+			touchedSrc := false
+			touchedDoc := false
+			for _, file := range commit.Files {
+				fileSlash := filepath.ToSlash(file)
+				if !touchedSrc && (srcPrefix == "." || strings.HasPrefix(fileSlash, srcPrefix+"/") || fileSlash == srcPrefix) {
+					touchedSrc = true
 				}
-				if fileSlash == filepath.ToSlash(pair.docFile) {
-					pairCounts[i].docCommits++
+				if !touchedDoc && fileSlash == docSlash {
+					touchedDoc = true
 				}
+			}
+			if touchedSrc {
+				pairCounts[i].sourceCommits++
+			}
+			if touchedDoc {
+				pairCounts[i].docCommits++
 			}
 		}
 	}
