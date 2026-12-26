@@ -96,9 +96,8 @@ stringer/
 │   ├── gitcli/             # Native git CLI wrapper (DR-011)
 │   │   └── gitcli.go           # Shell out to git for blame and ownership
 │   ├── llm/                # LLM provider abstraction
-│   │   ├── provider.go         # Provider interface and registry
-│   │   ├── anthropic.go        # Anthropic Claude provider
-│   │   └── openai.go           # OpenAI-compatible provider
+│   │   ├── llm.go              # Provider interface and Request/Response types
+│   │   └── anthropic.go        # Anthropic Claude provider (supports ANTHROPIC_MODEL override)
 │   ├── log/                # Structured logging
 │   │   └── log.go              # slog-based logging helpers
 │   ├── mcpserver/          # MCP server for AI agent integration
@@ -141,6 +140,8 @@ stringer/
 │   │   └── state.go            # Load/Save/FilterNew/Build for .stringer/last-scan.json; SaveHistoryAuto/LoadHistoryAuto store scan-history.json under $XDG_STATE_HOME/stringer/ when .stringer/ does not already exist so scans stay read-only
 │   ├── validate/           # JSONL validation for beads compatibility
 │   │   └── validate.go         # Validate() — field-level JSONL validation
+│   ├── workspace/          # Monorepo layout detection (go.work, pnpm, npm, lerna, nx, Cargo)
+│   │   └── workspace.go        # Detect() and workspace layout parsers
 │   └── testable/           # Interfaces for test mock injection
 │       ├── exec.go             # CommandExecutor interface
 │       ├── exec_mock.go        # Mock command executor

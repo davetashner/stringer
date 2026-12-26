@@ -171,6 +171,12 @@ func parsePriorityResponse(content string) ([]priorityResponseItem, error) {
 	return nil, fmt.Errorf("failed to parse LLM response as priority JSON: %.200s", content)
 }
 
+// ApplyPriorityOverrides sets priority on signals whose FilePath matches any
+// override pattern. Deterministic and requires no LLM call.
+func ApplyPriorityOverrides(signals []signal.RawSignal, overrides []PriorityOverride) []signal.RawSignal {
+	return applyOverrides(signals, overrides)
+}
+
 // applyOverrides sets priority on signals whose FilePath matches any override pattern.
 // Override priorities take precedence over LLM-assigned priorities.
 func applyOverrides(signals []signal.RawSignal, overrides []PriorityOverride) []signal.RawSignal {

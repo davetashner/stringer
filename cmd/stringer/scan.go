@@ -337,9 +337,23 @@ func collectorProgressLogger(workspace string) pipeline.Progress {
 }
 
 // runLLMAnalysis runs optional LLM-based priority inference and dependency
-// detection on the scan results.
+// detection on the scan results, plus deterministic priority_overrides from
+// .stringer.yaml (which apply even without an LLM pass).
 func (sc *scanContext) runLLMAnalysis() error {
-	if !scanInferPriority && !scanInferDeps {
+	var overrides []analysis.PriorityOverride
+	if sc.fileCfg != nil {
+		for _, o := range sc.fileCfg.PriorityOverrides {
+			overrides = append(overrides, analysis.PriorityOverride{
+				Pattern:  o.Pattern,
+				Priority: o.Priority,
+			})
+		}
+	}
+
+	if sc.scanCfg.NoLLM || (!scanInferPriority && !scanInferDeps) {
+		if len(overrides) > 0 {
+			sc.result.Signals = analysis.ApplyPriorityOverrides(sc.result.Signals, overrides)
+		}
 		return nil
 	}
 
@@ -349,20 +363,13 @@ func (sc *scanContext) runLLMAnalysis() error {
 	}
 
 	if scanInferPriority {
-		var overrides []analysis.PriorityOverride
-		if sc.fileCfg != nil {
-			for _, o := range sc.fileCfg.PriorityOverrides {
-				overrides = append(overrides, analysis.PriorityOverride{
-					Pattern:  o.Pattern,
-					Priority: o.Priority,
-				})
-			}
-		}
 		var inferErr error
 		sc.result.Signals, inferErr = analysis.InferPriorities(sc.cmd.Context(), sc.result.Signals, provider, overrides)
 		if inferErr != nil {
 			slog.Warn("priority inference error", "error", inferErr)
 		}
+	} else if len(overrides) > 0 {
+		sc.result.Signals = analysis.ApplyPriorityOverrides(sc.result.Signals, overrides)
 	}
 
 	if scanInferDeps {
