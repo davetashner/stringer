@@ -6,7 +6,7 @@ package pipeline
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"path/filepath"
 	"sort"
 	"sync"
@@ -148,7 +148,7 @@ func (p *Pipeline) Run(ctx context.Context) (*signal.ScanResult, error) {
 					// Silently ignore.
 				default:
 					// ErrorModeWarn (default).
-					log.Printf("collector %q returned error: %v", result.Collector, redact.String(result.Err.Error()))
+					slog.Warn("pipeline: collector returned error", "collector", result.Collector, "error", redact.String(result.Err.Error()))
 				}
 			}
 			return nil
@@ -178,8 +178,10 @@ func (p *Pipeline) Run(ctx context.Context) (*signal.ScanResult, error) {
 		for _, s := range result.Signals {
 			errs := ValidateSignal(s)
 			if len(errs) > 0 {
-				log.Printf("skipping invalid signal from %q (title=%q): %v",
-					p.collectors[i].Name(), redact.String(s.Title), errs)
+				slog.Warn("pipeline: skipping invalid signal",
+					"collector", p.collectors[i].Name(),
+					"title", redact.String(s.Title),
+					"errors", errs)
 				continue
 			}
 			allSignals = append(allSignals, s)
@@ -190,18 +192,7 @@ func (p *Pipeline) Run(ctx context.Context) (*signal.ScanResult, error) {
 	allSignals = DeduplicateSignals(allSignals)
 
 	// Apply MaxIssues cap if configured.
-	// Sort by priority first so the most actionable signals survive truncation.
-	if p.config.MaxIssues > 0 && len(allSignals) > p.config.MaxIssues {
-		sort.SliceStable(allSignals, func(i, j int) bool {
-			pi := effectivePriority(allSignals[i])
-			pj := effectivePriority(allSignals[j])
-			if pi != pj {
-				return pi < pj // P1 < P2 < P3 < P4
-			}
-			return allSignals[i].Confidence > allSignals[j].Confidence
-		})
-		allSignals = allSignals[:p.config.MaxIssues]
-	}
+	allSignals = ApplyMaxIssues(allSignals, p.config.MaxIssues)
 
 	// Build aggregated metrics map from collector results.
 	metrics := make(map[string]any)
@@ -268,6 +259,35 @@ func (p *Pipeline) startHeartbeat(mu *sync.Mutex, started []time.Time, finished 
 	}
 }
 
+// ApplyMaxIssues sorts signals by effective priority (P1..P4) then descending
+// confidence and truncates to maxIssues. When maxIssues <= 0 or the slice is
+// already within the cap, signals is returned unchanged.
+func ApplyMaxIssues(signals []signal.RawSignal, maxIssues int) []signal.RawSignal {
+	if maxIssues <= 0 || len(signals) <= maxIssues {
+		return signals
+	}
+	sort.SliceStable(signals, func(i, j int) bool {
+		pi := effectivePriority(signals[i])
+		pj := effectivePriority(signals[j])
+		if pi != pj {
+			return pi < pj // P1 < P2 < P3 < P4
+		}
+		return signals[i].Confidence > signals[j].Confidence
+	})
+	return signals[:maxIssues]
+}
+
+// filterMinConfidence returns only signals with Confidence >= minConf.
+func filterMinConfidence(signals []signal.RawSignal, minConf float64) []signal.RawSignal {
+	filtered := make([]signal.RawSignal, 0, len(signals))
+	for _, s := range signals {
+		if s.Confidence >= minConf {
+			filtered = append(filtered, s)
+		}
+	}
+	return filtered
+}
+
 // effectivePriority returns the signal's priority for sorting.
 // Uses the LLM-inferred priority if set, otherwise maps confidence to P1-P4.
 func effectivePriority(s signal.RawSignal) int {
@@ -298,9 +318,13 @@ func (p *Pipeline) errorMode(collectorName string) signal.ErrorMode {
 func (p *Pipeline) runCollector(ctx context.Context, c collector.Collector) signal.CollectorResult {
 	opts := p.config.CollectorOpts[c.Name()]
 
-	// Prepend global exclude patterns so they apply to every collector.
+	// Prepend global exclude patterns into a fresh slice so concurrent
+	// collector goroutines never race on p.config.ExcludePatterns's backing array.
 	if len(p.config.ExcludePatterns) > 0 {
-		opts.ExcludePatterns = append(p.config.ExcludePatterns, opts.ExcludePatterns...)
+		merged := make([]string, 0, len(p.config.ExcludePatterns)+len(opts.ExcludePatterns))
+		merged = append(merged, p.config.ExcludePatterns...)
+		merged = append(merged, opts.ExcludePatterns...)
+		opts.ExcludePatterns = merged
 	}
 
 	// Apply per-collector timeout if configured.
@@ -314,6 +338,9 @@ func (p *Pipeline) runCollector(ctx context.Context, c collector.Collector) sign
 
 	signals, err := c.Collect(ctx, p.config.RepoPath, opts)
 	normalizeFilePaths(signals)
+	if err == nil && opts.MinConfidence > 0 {
+		signals = filterMinConfidence(signals, opts.MinConfidence)
+	}
 
 	result := signal.CollectorResult{
 		Collector: c.Name(),

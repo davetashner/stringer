@@ -107,17 +107,19 @@ func init() {
 // scanContext holds shared state across the scan lifecycle, reducing parameter
 // passing between stages.
 type scanContext struct {
-	cmd             *cobra.Command
-	absPath         string
-	gitRoot         string
-	workspaces      []workspaceEntry
-	scanCfg         signal.ScanConfig
-	fileCfg         *config.Config
-	result          *signal.ScanResult
-	collectorNames  []string
-	allSignals      []signal.RawSignal      // pre-filter signals for delta state
-	suppressedCount int                     // count of baseline-suppressed signals
-	baselineState   *baseline.BaselineState // retained for SARIF suppression mapping
+	cmd              *cobra.Command
+	absPath          string
+	gitRoot          string
+	workspaces       []workspaceEntry
+	scanCfg          signal.ScanConfig
+	fileCfg          *config.Config
+	result           *signal.ScanResult
+	collectorNames   []string
+	allSignals       []signal.RawSignal      // pre-filter signals for delta state
+	suppressedCount  int                     // count of baseline-suppressed signals
+	baselineState    *baseline.BaselineState // retained for SARIF suppression mapping
+	beadsConventions *beads.Conventions      // per-scan beads conventions (never mutates global formatter)
+	sarifFormatter   *output.SARIFFormatter  // per-scan SARIF formatter (never mutates global formatter)
 }
 
 func runScan(cmd *cobra.Command, args []string) error {
@@ -181,6 +183,9 @@ func runScan(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// 5b. Apply MaxIssues cap after enrichment, filtering, and priority inference.
+	sc.result.Signals = pipeline.ApplyMaxIssues(sc.result.Signals, sc.scanCfg.MaxIssues)
+
 	// 6. Determine exit code based on collector results.
 	exitCode := computeExitCode(sc.result, scanStrict)
 
@@ -197,7 +202,7 @@ func runScan(cmd *cobra.Command, args []string) error {
 	}
 
 	// 9. Write formatted output.
-	if err := writeScanOutput(cmd, sc.result, sc.scanCfg); err != nil {
+	if err := sc.writeScanOutput(); err != nil {
 		return err
 	}
 
@@ -208,9 +213,10 @@ func runScan(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// 11. Save scan history (best-effort).
+	// 11. Save scan history (best-effort; debug-level on failure so read-only
+	// environments and --quiet runs stay clean).
 	if err := saveHistory(absPath, sc.result, sc.workspaces); err != nil {
-		slog.Warn("failed to save scan history", "error", err)
+		slog.Debug("failed to save scan history", "error", err)
 	}
 
 	if exitCode != ExitOK {
@@ -231,6 +237,9 @@ func (sc *scanContext) runPipeline() error {
 		if err != nil {
 			return err
 		}
+		// Defer MaxIssues cap until after cross-workspace aggregation,
+		// co-location enrichment, baseline suppression, and post-filters.
+		wsCfg.MaxIssues = 0
 		applyWorkspaceMembers(&wsCfg, ws, sc.gitRoot)
 
 		p, err := pipeline.New(wsCfg)
@@ -423,8 +432,8 @@ func loadScanConfig(cmd *cobra.Command, absPath, gitRoot string) (signal.ScanCon
 	}
 	collectors = applyCollectorExclusions(collectors, scanExcludeCollectors)
 
-	// Load config file.
-	fileCfg, err := config.Load(absPath)
+	// Load effective config (global defaults overlaid with repo .stringer.yaml).
+	fileCfg, err := config.LoadEffective(absPath)
 	if err != nil {
 		return signal.ScanConfig{}, nil, exitError(ExitInvalidArgs, "stringer: failed to load %s (%v)", config.FileName, err)
 	}
@@ -522,7 +531,7 @@ func loadScanConfig(cmd *cobra.Command, absPath, gitRoot string) (signal.ScanCon
 func (sc *scanContext) filterResults() error {
 	// Delta filtering: load previous state, filter to new signals.
 	if scanDelta {
-		prevState, err := state.Load(sc.absPath)
+		prevState, err := loadDeltaState(sc.absPath, sc.workspaces)
 		if err != nil {
 			return exitError(ExitTotalFailure, "stringer: failed to load delta state (%v)", err)
 		}
@@ -578,15 +587,9 @@ func (sc *scanContext) filterResults() error {
 			slog.Info("beads dedup", "before", before, "after", len(sc.result.Signals),
 				"filtered", before-len(sc.result.Signals))
 
-			// Adopt beads conventions for output formatting.
+			// Adopt beads conventions for output formatting (per-scan instance).
 			if sc.scanCfg.OutputFormat == "beads" {
-				if conventions := beads.DetectConventions(existingBeads); conventions != nil {
-					if f, _ := output.GetFormatter("beads"); f != nil {
-						if bf, ok := f.(*output.BeadsFormatter); ok {
-							bf.SetConventions(conventions)
-						}
-					}
-				}
+				sc.beadsConventions = beads.DetectConventions(existingBeads)
 			}
 		}
 	}
@@ -644,15 +647,32 @@ func (sc *scanContext) filterResults() error {
 	return nil
 }
 
-// writeScanOutput selects the formatter and writes the scan result to the
-// configured output destination (file or stdout).
-func writeScanOutput(cmd *cobra.Command, result *signal.ScanResult, scanCfg signal.ScanConfig) error {
-	formatter, _ := output.GetFormatter(scanCfg.OutputFormat) // already validated in loadScanConfig
+// writeScanOutput selects the formatter (using per-scan instances for
+// stateful formatters so global singletons are never mutated) and writes the
+// scan result to the configured output destination (file or stdout).
+func (sc *scanContext) writeScanOutput() error {
+	var formatter output.Formatter
+	switch {
+	case sc.scanCfg.OutputFormat == "sarif" && sc.sarifFormatter != nil:
+		formatter = sc.sarifFormatter
+	case sc.scanCfg.OutputFormat == "beads" && sc.beadsConventions != nil:
+		bf := output.NewBeadsFormatter()
+		bf.SetConventions(sc.beadsConventions)
+		formatter = bf
+	default:
+		formatter, _ = output.GetFormatter(sc.scanCfg.OutputFormat) // already validated in loadScanConfig
+	}
 
+	return writeFormattedOutput(sc.cmd, sc.result, sc.scanCfg.OutputFormat, formatter)
+}
+
+// writeFormattedOutput writes result using the given formatter to stdout or
+// scanOutput.
+func writeFormattedOutput(cmd *cobra.Command, result *signal.ScanResult, formatName string, formatter output.Formatter) error {
 	// Directory formatters write to a directory instead of a stream.
 	if df, ok := formatter.(output.DirectoryFormatter); ok {
 		if scanOutput == "" {
-			return exitError(ExitInvalidArgs, "stringer: %s format requires --output (-o) flag to specify output directory", scanCfg.OutputFormat)
+			return exitError(ExitInvalidArgs, "stringer: %s format requires --output (-o) flag to specify output directory", formatName)
 		}
 		if err := df.FormatDir(result.Signals, scanOutput); err != nil {
 			return exitError(ExitTotalFailure, "stringer: formatting failed (%v)", err)
@@ -789,14 +809,12 @@ func printDryRun(cmd *cobra.Command, result *signal.ScanResult, exitCode int, su
 	return nil
 }
 
-// configureSARIFFormatter sets baseline state and SARIF baseline on the
-// registered SARIF formatter so it can emit suppressions and baselineState.
+// configureSARIFFormatter builds a per-scan SARIF formatter configured with
+// baseline state and SARIF baseline comparison, leaving the registry singleton
+// untouched.
 func (sc *scanContext) configureSARIFFormatter() error {
-	formatter, _ := output.GetFormatter("sarif")
-	sf, ok := formatter.(*output.SARIFFormatter)
-	if !ok {
-		return nil
-	}
+	sf := output.NewSARIFFormatter()
+	sf.RepoPath = sc.absPath
 
 	// Wire baseline state for suppression mapping (SA5.1).
 	if sc.baselineState != nil {
@@ -813,6 +831,7 @@ func (sc *scanContext) configureSARIFFormatter() error {
 		sf.SARIFBaseline = doc
 	}
 
+	sc.sarifFormatter = sf
 	return nil
 }
 

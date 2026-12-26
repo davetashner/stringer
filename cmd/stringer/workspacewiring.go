@@ -227,19 +227,81 @@ func saveDeltaState(absPath string, collectorNames []string, allSignals []signal
 	return nil
 }
 
-// saveHistory loads existing scan history, appends a new entry from the result,
-// and saves it back. For monorepo scans, history is saved per-workspace.
-func saveHistory(absPath string, result *signal.ScanResult, workspaces []workspaceEntry) error {
-	hasWorkspaces := false
-	for _, ws := range workspaces {
-		if ws.Name != "" {
-			hasWorkspaces = true
-			break
-		}
+// loadDeltaState loads previous delta state. For monorepo scans, it merges
+// the per-workspace state files written by saveDeltaState (falling back to the
+// root state file if no per-workspace state exists yet).
+func loadDeltaState(absPath string, workspaces []workspaceEntry) (*state.ScanState, error) {
+	if !hasNamedWorkspaces(workspaces) {
+		return state.Load(absPath)
 	}
 
-	if !hasWorkspaces {
+	var merged *state.ScanState
+	seenHash := make(map[string]bool)
+	for _, ws := range workspaces {
+		wsName := ws.Name
+		if wsName == "" {
+			wsName = "_root"
+		}
+		wsState, err := state.LoadWorkspace(absPath, wsName)
+		if err != nil {
+			return nil, err
+		}
+		if wsState == nil {
+			continue
+		}
+		if merged == nil {
+			cp := *wsState
+			cp.SignalHashes = nil
+			cp.SignalMetas = nil
+			merged = &cp
+		}
+		for _, h := range wsState.SignalHashes {
+			if !seenHash[h] {
+				seenHash[h] = true
+				merged.SignalHashes = append(merged.SignalHashes, h)
+			}
+		}
+		merged.SignalMetas = append(merged.SignalMetas, wsState.SignalMetas...)
+		merged.SignalCount = len(merged.SignalHashes)
+	}
+	if merged != nil {
+		return merged, nil
+	}
+	return state.Load(absPath)
+}
+
+func hasNamedWorkspaces(workspaces []workspaceEntry) bool {
+	for _, ws := range workspaces {
+		if ws.Name != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// saveHistory loads existing scan history, appends a new entry from the result,
+// and saves it back. For monorepo scans, history is saved per-workspace with
+// only that workspace's signals (plus a root aggregate entry so `stringer
+// report` can render trends across the whole repo). History is written out of
+// repo when <repo>/.stringer/ does not already exist so scanning remains
+// read-only.
+func saveHistory(absPath string, result *signal.ScanResult, workspaces []workspaceEntry) error {
+	if !hasNamedWorkspaces(workspaces) {
 		return saveHistoryForWorkspace(absPath, "", result)
+	}
+
+	// Save root aggregate history for repo-wide trend reports.
+	if err := saveHistoryForWorkspace(absPath, "", result); err != nil {
+		return err
+	}
+
+	byWS := make(map[string][]signal.RawSignal)
+	for _, sig := range result.Signals {
+		ws := sig.Workspace
+		if ws == "" {
+			ws = "_root"
+		}
+		byWS[ws] = append(byWS[ws], sig)
 	}
 
 	for _, ws := range workspaces {
@@ -247,16 +309,42 @@ func saveHistory(absPath string, result *signal.ScanResult, workspaces []workspa
 		if wsName == "" {
 			wsName = "_root"
 		}
-		if err := saveHistoryForWorkspace(absPath, wsName, result); err != nil {
+		wsResult := &signal.ScanResult{
+			Signals: byWS[wsName],
+			Results: filterCollectorResultsByWorkspace(result.Results, wsName),
+		}
+		if err := saveHistoryForWorkspace(absPath, wsName, wsResult); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func filterCollectorResultsByWorkspace(results []signal.CollectorResult, wsName string) []signal.CollectorResult {
+	var out []signal.CollectorResult
+	for _, cr := range results {
+		var wsSigs []signal.RawSignal
+		for _, s := range cr.Signals {
+			sw := s.Workspace
+			if sw == "" {
+				sw = "_root"
+			}
+			if sw == wsName {
+				wsSigs = append(wsSigs, s)
+			}
+		}
+		if len(wsSigs) > 0 {
+			cp := cr
+			cp.Signals = wsSigs
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
 // saveHistoryForWorkspace saves a single history entry for a workspace.
 func saveHistoryForWorkspace(absPath, workspace string, result *signal.ScanResult) error {
-	h, err := state.LoadHistoryWorkspace(absPath, workspace)
+	h, err := state.LoadHistoryAuto(absPath, workspace)
 	if err != nil {
 		slog.Warn("failed to load scan history, starting fresh", "error", err)
 		h = nil
@@ -265,17 +353,18 @@ func saveHistoryForWorkspace(absPath, workspace string, result *signal.ScanResul
 	entry := state.BuildHistoryEntry(absPath, result)
 	h = state.AppendEntry(h, entry)
 
-	if err := state.SaveHistoryWorkspace(absPath, workspace, h); err != nil {
+	dst, err := state.SaveHistoryAuto(absPath, workspace, h)
+	if err != nil {
 		return err
 	}
-	slog.Info("scan history saved", "entries", len(h.Entries))
+	slog.Info("scan history saved", "entries", len(h.Entries), "path", dst)
 	return nil
 }
 
 // loadAndInjectHistory loads scan history and injects it into result.Metrics
 // so that report sections can access it via the standard metrics pattern.
 func loadAndInjectHistory(absPath string, result *signal.ScanResult) {
-	h, err := state.LoadHistory(absPath)
+	h, err := state.LoadHistoryAuto(absPath, "")
 	if err != nil {
 		slog.Warn("failed to load scan history", "error", err)
 		return

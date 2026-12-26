@@ -123,7 +123,7 @@ func SaveWorkspace(repoPath, workspace string, s *ScanState) error {
 		return err
 	}
 
-	if err := FS.WriteFile(filepath.Join(dir, stateFile), data, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, stateFile), data, 0o644); err != nil {
 		return fmt.Errorf("write state file: %w", err)
 	}
 	return nil

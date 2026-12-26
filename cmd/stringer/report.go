@@ -137,7 +137,7 @@ func runReport(cmd *cobra.Command, args []string) error {
 		}
 		collectors = applyReportCollectorExclusions(collectors, reportExcludeCollectors)
 
-		fileCfg, err := config.Load(wsPath)
+		fileCfg, err := config.LoadEffective(wsPath)
 		if err != nil {
 			return fmt.Errorf("stringer: failed to load %s (%v)", config.FileName, err)
 		}
