@@ -118,6 +118,10 @@ func (c *GitHubCollector) Collect(ctx context.Context, repoPath string, opts sig
 	if opts.GitRoot != "" {
 		gitPath = opts.GitRoot
 	}
+	scope := newWorkspaceScope(repoPath, gitPath, opts.WorkspaceMembers)
+	if !scope.repoWide() {
+		return nil, nil
+	}
 	owner, repo, err := parseGitHubRemoteWith(opener, gitPath)
 	if err != nil {
 		slog.Info("cannot determine GitHub remote, skipping GitHub collector", "error", err)

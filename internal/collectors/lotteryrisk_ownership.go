@@ -6,6 +6,7 @@ package collectors
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -226,6 +227,69 @@ func contributorLabel(id int) string {
 	first := (id / 26) - 1
 	second := id % 26
 	return "Contributor " + string(rune('A'+first)) + string(rune('A'+second))
+}
+
+// singleMaintainerShareThreshold is the repo-wide blamed-line share above which
+// per-directory lottery-risk signals are collapsed into one repo-level signal.
+const singleMaintainerShareThreshold = 0.95
+
+// collapseSingleMaintainer checks whether all flagged directories belong to a
+// single-maintainer repository (>= 95% of total blamed lines from one author
+// across at least 2 flagged directories). When true, it returns one consolidated
+// signal so solo projects are not flooded with identical per-directory alerts.
+func collapseSingleMaintainer(
+	ownership map[string]*dirOwnership,
+	signals []signal.RawSignal,
+	anon *nameAnonymizer,
+	hist historyInfo,
+) (signal.RawSignal, bool) {
+	if len(signals) < 2 {
+		return signal.RawSignal{}, false
+	}
+	totals := make(map[string]int)
+	totalLines := 0
+	for _, own := range ownership {
+		for author, st := range own.Authors {
+			if st.BlameLines > 0 {
+				totals[author] += st.BlameLines
+				totalLines += st.BlameLines
+			}
+		}
+	}
+	if totalLines == 0 {
+		return signal.RawSignal{}, false
+	}
+	topAuthor := ""
+	topLines := 0
+	for author, lines := range totals {
+		if lines > topLines || (lines == topLines && author < topAuthor) {
+			topAuthor = author
+			topLines = lines
+		}
+	}
+	share := float64(topLines) / float64(totalLines)
+	if share < singleMaintainerShareThreshold {
+		return signal.RawSignal{}, false
+	}
+	display := topAuthor
+	if anon != nil {
+		display = anon.anonymize(topAuthor)
+	}
+	pct := int(math.Round(share * 100))
+	sig := signal.RawSignal{
+		Source:      "lotteryrisk",
+		Kind:        "low-lottery-risk",
+		FilePath:    ".",
+		Title:       fmt.Sprintf("Single-maintainer repository (lottery risk 1, primary: %s %d%% across %d directories)", display, pct, len(signals)),
+		Description: fmt.Sprintf("Repository is maintained almost exclusively by %s (%d%% of %d blamed lines across %d flagged directories).", display, pct, totalLines, len(signals)),
+		Author:      display,
+		Confidence:  lotteryRiskConfidence(1),
+		Tags:        []string{"low-lottery-risk", "lottery-risk", "knowledge-silo", "single-maintainer"},
+	}
+	if hist.Shallow {
+		applyShallowCaveat(&sig, hist.Commits)
+	}
+	return sig, true
 }
 
 // resolveAnonymize determines whether author names should be anonymized based

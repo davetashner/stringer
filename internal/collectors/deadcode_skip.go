@@ -218,7 +218,7 @@ func isEntryPointPath(relPath string, isDir bool) bool {
 		return deadCodeRootEntryNames[rel] || rel == "src/bin"
 	}
 	base := filepath.Base(rel)
-	if deadCodeEntryFiles[base] || rel == "src/main.rs" {
+	if deadCodeEntryFiles[base] || rel == "src/main.rs" || strings.HasSuffix(base, "Application.java") {
 		return true
 	}
 	return !strings.Contains(rel, "/") && deadCodeRootEntryNames[base]
@@ -229,12 +229,50 @@ func isEntryPointPath(relPath string, isDir bool) bool {
 // without one (laravel/framework, most packages) is a library too.
 var composerType = regexp.MustCompile(`"type"\s*:\s*"([^"]*)"`)
 
+// npmPrivateTrue matches `"private": true` in package.json (a private package
+// cannot be published for downstream consumption, so it is an app/workspace).
+var npmPrivateTrue = regexp.MustCompile(`"private"\s*:\s*true\b`)
+
+// appConfigMarkers are root files that identify web/frontend/container
+// applications (SvelteKit, Next, Nuxt, Astro, Remix, Angular, Docker).
+var appConfigMarkers = []string{
+	"svelte.config.js", "svelte.config.ts", "svelte.config.mjs", "svelte.config.cjs",
+	"next.config.js", "next.config.ts", "next.config.mjs", "next.config.cjs",
+	"nuxt.config.js", "nuxt.config.ts", "nuxt.config.mjs",
+	"astro.config.js", "astro.config.ts", "astro.config.mjs",
+	"remix.config.js", "remix.config.ts",
+	"angular.json",
+	"Dockerfile", "compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+}
+
+// hasFrameworkAppMarker reports whether repoPath contains a web-framework or
+// container application marker at the root.
+func hasFrameworkAppMarker(repoPath string) bool {
+	exists := func(name string) bool {
+		_, err := FS.Stat(filepath.Join(repoPath, name))
+		return err == nil
+	}
+	for _, marker := range appConfigMarkers {
+		if exists(marker) {
+			return true
+		}
+	}
+	if exists("index.html") {
+		for _, v := range []string{"vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts"} {
+			if exists(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // manifestKind inspects the package manifests at the repo root and reports
 // whether one declares the repository a library (Cargo `[lib]`,
-// package.json `main`/`exports` without `bin`, pyproject `[project]` without
-// `[project.scripts]`, composer `"type": "library"` or no `type` (the
-// composer default), a `setup.py`) or an
-// application (Cargo `[[bin]]`, package.json `bin`).
+// package.json `main`/`exports` without `bin` or `"private": true`, pyproject
+// `[project]` without `[project.scripts]`, composer `"type": "library"` or no
+// `type`, a `setup.py`) or an application (Cargo `[[bin]]`, package.json `bin`
+// or `"private": true`, web-framework configs, Dockerfile/compose).
 func manifestKind(repoPath string) (lib, app bool) {
 	read := func(name string) (string, bool) {
 		c, err := readFileContent(filepath.Join(repoPath, name))
@@ -246,8 +284,9 @@ func manifestKind(repoPath string) (lib, app bool) {
 	}
 	if c, ok := read("package.json"); ok {
 		hasBin := strings.Contains(c, `"bin"`)
-		app = app || hasBin
-		lib = lib || (!hasBin && (strings.Contains(c, `"main"`) || strings.Contains(c, `"exports"`)))
+		isPrivate := npmPrivateTrue.MatchString(c)
+		app = app || hasBin || isPrivate
+		lib = lib || (!hasBin && !isPrivate && (strings.Contains(c, `"main"`) || strings.Contains(c, `"exports"`)))
 	}
 	if c, ok := read("pyproject.toml"); ok {
 		hasScripts := strings.Contains(c, "[project.scripts]") || strings.Contains(c, "[project.gui-scripts]")
@@ -259,6 +298,9 @@ func manifestKind(repoPath string) (lib, app bool) {
 	}
 	if _, err := FS.Stat(filepath.Join(repoPath, "setup.py")); err == nil {
 		lib = true
+	}
+	if hasFrameworkAppMarker(repoPath) {
+		app = true
 	}
 	return lib, app
 }

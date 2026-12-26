@@ -164,7 +164,7 @@ func (c *LotteryRiskCollector) Collect(ctx context.Context, repoPath string, opt
 
 	// Shallow clones over-report ownership; detect once and annotate signals.
 	hist := detectHistory(ctx, gitRoot)
-	if hist.Shallow {
+	if hist.Shallow && scope.repoWide() {
 		slog.Warn("lottery risk: shallow clone detected, ownership is over-estimated and confidence is capped",
 			"commits", hist.Commits, "cap", shallowConfidenceCap)
 	}
@@ -205,6 +205,14 @@ func (c *LotteryRiskCollector) Collect(ctx context.Context, repoPath string, opt
 			}
 			signals = append(signals, sig)
 		}
+	}
+
+	// Collapse single-maintainer repositories: when multiple directories are
+	// flagged and one author owns >= 95% of all blamed lines across the
+	// scanned directories, emit a single repo-level signal instead of repeating
+	// the same 100% critical signal for every directory.
+	if collapsed, ok := collapseSingleMaintainer(ownership, signals, anon, hist); ok {
+		signals = []signal.RawSignal{collapsed}
 	}
 
 	c.metrics = &LotteryRiskMetrics{Directories: metricsDirectories}
