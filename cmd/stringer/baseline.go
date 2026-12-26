@@ -212,7 +212,7 @@ func runBaselineCreate(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	fileCfg, err := config.Load(absPath)
+	fileCfg, err := config.LoadEffective(absPath)
 	if err != nil {
 		return exitError(ExitInvalidArgs, "stringer: failed to load config (%v)", err)
 	}
@@ -222,18 +222,8 @@ func runBaselineCreate(cmd *cobra.Command, args []string) error {
 		Collectors: collectors,
 	}
 	scanCfg = config.Merge(fileCfg, scanCfg)
-
-	// Set GitRoot for subdirectory scans.
-	if gitRoot != absPath {
-		if scanCfg.CollectorOpts == nil {
-			scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-		}
-		for _, name := range []string{"todos", "gitlog", "lotteryrisk"} {
-			co := scanCfg.CollectorOpts[name]
-			co.GitRoot = gitRoot
-			scanCfg.CollectorOpts[name] = co
-		}
-	}
+	setGitRootOpts(&scanCfg, absPath, gitRoot)
+	filterDisabledCollectors(&scanCfg, fileCfg)
 
 	p, err := pipeline.New(scanCfg)
 	if err != nil {

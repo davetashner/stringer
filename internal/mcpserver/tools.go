@@ -8,11 +8,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/davetashner/stringer/internal/baseline"
 	"github.com/davetashner/stringer/internal/beads"
 	"github.com/davetashner/stringer/internal/collector"
 	_ "github.com/davetashner/stringer/internal/collectors"
@@ -38,23 +40,32 @@ func redactErr(err error) error {
 
 // ScanInput is the input schema for the stringer scan MCP tool.
 type ScanInput struct {
-	Path          string  `json:"path" jsonschema:"Repository path to scan (defaults to current directory)"`
-	Collectors    string  `json:"collectors,omitempty" jsonschema:"Comma-separated list of collectors to run (default: all)"`
-	Format        string  `json:"format,omitempty" jsonschema:"Output format: json, beads, markdown, tasks (default: json)"`
-	MaxIssues     int     `json:"max_issues,omitempty" jsonschema:"Cap output count (0 = unlimited)"`
-	MinConfidence float64 `json:"min_confidence,omitempty" jsonschema:"Filter signals below this confidence threshold (0.0-1.0)"`
-	Kind          string  `json:"kind,omitempty" jsonschema:"Filter signals by kind (comma-separated)"`
-	GitDepth      int     `json:"git_depth,omitempty" jsonschema:"Max commits to examine (default 1000)"`
-	GitSince      string  `json:"git_since,omitempty" jsonschema:"Only examine commits after this duration (e.g. 90d, 6m, 1y)"`
+	Path              string   `json:"path" jsonschema:"Repository path to scan (defaults to current directory)"`
+	Collectors        string   `json:"collectors,omitempty" jsonschema:"Comma-separated list of collectors to run (default: all)"`
+	ExcludeCollectors string   `json:"exclude_collectors,omitempty" jsonschema:"Comma-separated list of collectors to skip"`
+	Format            string   `json:"format,omitempty" jsonschema:"Output format: json, beads, markdown, sarif, tasks, html (default: json)"`
+	MaxIssues         int      `json:"max_issues,omitempty" jsonschema:"Cap output count (0 = unlimited)"`
+	MinConfidence     float64  `json:"min_confidence,omitempty" jsonschema:"Filter signals below this confidence threshold (0.0-1.0)"`
+	Kind              string   `json:"kind,omitempty" jsonschema:"Filter signals by kind (comma-separated)"`
+	Exclude           []string `json:"exclude,omitempty" jsonschema:"Glob patterns to exclude from scanning"`
+	Paths             []string `json:"paths,omitempty" jsonschema:"Restrict scanning to specific files or directories"`
+	NoBaseline        bool     `json:"no_baseline,omitempty" jsonschema:"Skip baseline suppression filtering"`
+	IncludeIgnored    bool     `json:"include_ignored,omitempty" jsonschema:"Scan files ignored by .gitignore"`
+	GitDepth          int      `json:"git_depth,omitempty" jsonschema:"Max commits to examine (default 1000)"`
+	GitSince          string   `json:"git_since,omitempty" jsonschema:"Only examine commits after this duration (e.g. 90d, 6m, 1y)"`
 }
 
 // ReportInput is the input schema for the stringer report MCP tool.
 type ReportInput struct {
-	Path       string `json:"path" jsonschema:"Repository path to analyze (defaults to current directory)"`
-	Collectors string `json:"collectors,omitempty" jsonschema:"Comma-separated list of collectors to run (default: all)"`
-	Sections   string `json:"sections,omitempty" jsonschema:"Comma-separated list of report sections to include"`
-	GitDepth   int    `json:"git_depth,omitempty" jsonschema:"Max commits to examine (default 1000)"`
-	GitSince   string `json:"git_since,omitempty" jsonschema:"Only examine commits after this duration (e.g. 90d, 6m, 1y)"`
+	Path              string   `json:"path" jsonschema:"Repository path to analyze (defaults to current directory)"`
+	Collectors        string   `json:"collectors,omitempty" jsonschema:"Comma-separated list of collectors to run (default: all)"`
+	ExcludeCollectors string   `json:"exclude_collectors,omitempty" jsonschema:"Comma-separated list of collectors to skip"`
+	Sections          string   `json:"sections,omitempty" jsonschema:"Comma-separated list of report sections to include"`
+	Exclude           []string `json:"exclude,omitempty" jsonschema:"Glob patterns to exclude from scanning"`
+	Paths             []string `json:"paths,omitempty" jsonschema:"Restrict scanning to specific files or directories"`
+	IncludeIgnored    bool     `json:"include_ignored,omitempty" jsonschema:"Scan files ignored by .gitignore"`
+	GitDepth          int      `json:"git_depth,omitempty" jsonschema:"Max commits to examine (default 1000)"`
+	GitSince          string   `json:"git_since,omitempty" jsonschema:"Only examine commits after this duration (e.g. 90d, 6m, 1y)"`
 }
 
 // ContextInput is the input schema for the stringer context MCP tool.
@@ -122,21 +133,19 @@ func handleScan(ctx context.Context, _ *mcp.CallToolRequest, input ScanInput) (*
 		return nil, nil, redactErr(err)
 	}
 
-	// Parse collectors.
-	var collectors []string
-	if input.Collectors != "" {
-		collectors = splitAndTrim(input.Collectors)
-	}
-
 	// Determine format (default to json for MCP consumers).
 	format := "json"
 	if input.Format != "" {
 		format = input.Format
 	}
 
-	// Validate format.
-	if _, err := output.GetFormatter(format); err != nil {
+	// Validate format (directory-only formatters cannot stream via MCP text).
+	formatter, err := output.GetFormatter(format)
+	if err != nil {
 		return nil, nil, fmt.Errorf("unsupported format %q", format)
+	}
+	if _, isDir := formatter.(output.DirectoryFormatter); isDir {
+		return nil, nil, fmt.Errorf("format %q writes a directory and is not supported over MCP; use json, markdown, beads, sarif, tasks, or html", format)
 	}
 
 	// Validate confidence bounds.
@@ -144,48 +153,26 @@ func handleScan(ctx context.Context, _ *mcp.CallToolRequest, input ScanInput) (*
 		return nil, nil, fmt.Errorf("min_confidence must be between 0.0 and 1.0, got %g", input.MinConfidence)
 	}
 
-	// Load and merge config.
-	fileCfg, err := config.Load(pathInfo.AbsPath)
+	scanCfg, fileCfg, err := buildMCPScanConfig(pathInfo, mcpScanParams{
+		Collectors:        input.Collectors,
+		ExcludeCollectors: input.ExcludeCollectors,
+		Format:            format,
+		Exclude:           input.Exclude,
+		Paths:             input.Paths,
+		IncludeIgnored:    input.IncludeIgnored,
+		GitDepth:          input.GitDepth,
+		GitSince:          input.GitSince,
+	})
 	if err != nil {
-		return nil, nil, redactErr(fmt.Errorf("failed to load config: %w", err))
+		return nil, nil, redactErr(err)
 	}
 
-	scanCfg := signal.ScanConfig{
-		RepoPath:     pathInfo.AbsPath,
-		Collectors:   collectors,
-		OutputFormat: format,
-		MaxIssues:    input.MaxIssues,
+	// Defer MaxIssues cap until after enrichment, baseline, dedup, and post-filters.
+	maxIssues := scanCfg.MaxIssues
+	if input.MaxIssues > 0 {
+		maxIssues = input.MaxIssues
 	}
-	scanCfg = config.Merge(fileCfg, scanCfg)
-
-	// Set GitRoot for subdirectory scans.
-	if pathInfo.GitRoot != pathInfo.AbsPath {
-		if scanCfg.CollectorOpts == nil {
-			scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-		}
-		for _, name := range []string{"todos", "gitlog", "lotteryrisk"} {
-			co := scanCfg.CollectorOpts[name]
-			co.GitRoot = pathInfo.GitRoot
-			scanCfg.CollectorOpts[name] = co
-		}
-	}
-
-	// Apply git-depth and git-since.
-	if input.GitDepth > 0 || input.GitSince != "" {
-		if scanCfg.CollectorOpts == nil {
-			scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-		}
-		for _, name := range []string{"gitlog", "lotteryrisk"} {
-			co := scanCfg.CollectorOpts[name]
-			if input.GitDepth > 0 && co.GitDepth == 0 {
-				co.GitDepth = input.GitDepth
-			}
-			if input.GitSince != "" && co.GitSince == "" {
-				co.GitSince = input.GitSince
-			}
-			scanCfg.CollectorOpts[name] = co
-		}
-	}
+	scanCfg.MaxIssues = 0
 
 	// Create and run pipeline.
 	p, err := pipeline.New(scanCfg)
@@ -200,45 +187,15 @@ func handleScan(ctx context.Context, _ *mcp.CallToolRequest, input ScanInput) (*
 		return nil, nil, redactErr(fmt.Errorf("scan failed: %w", err))
 	}
 
-	// Apply confidence filter.
-	if input.MinConfidence > 0 {
-		var filtered []signal.RawSignal
-		for _, sig := range result.Signals {
-			if sig.Confidence >= input.MinConfidence {
-				filtered = append(filtered, sig)
-			}
-		}
-		result.Signals = filtered
-	}
+	pipeline.BoostColocatedSignals(result.Signals)
+	result.Signals = applyMCPPostFilters(result.Signals, pathInfo.AbsPath, fileCfg, input, maxIssues)
 
-	// Apply kind filter.
-	if input.Kind != "" {
-		kinds := make(map[string]bool)
-		for _, k := range splitAndTrim(input.Kind) {
-			kinds[strings.ToLower(k)] = true
-		}
-		var filtered []signal.RawSignal
-		for _, sig := range result.Signals {
-			if kinds[sig.Kind] {
-				filtered = append(filtered, sig)
-			}
-		}
-		result.Signals = filtered
+	// Format output (use fresh instance for stateful formatters).
+	if format == "sarif" {
+		sf := output.NewSARIFFormatter()
+		sf.RepoPath = pathInfo.AbsPath
+		formatter = sf
 	}
-
-	// Beads-aware dedup (read-only).
-	beadsAwareEnabled := fileCfg.BeadsAware == nil || *fileCfg.BeadsAware
-	if beadsAwareEnabled {
-		existingBeads, beadsErr := beads.LoadBeads(pathInfo.AbsPath)
-		if beadsErr != nil {
-			slog.Warn("failed to load existing beads", "error", beadsErr)
-		} else if existingBeads != nil {
-			result.Signals = beads.FilterAgainstExisting(result.Signals, existingBeads)
-		}
-	}
-
-	// Format output.
-	formatter, _ := output.GetFormatter(format)
 	var buf bytes.Buffer
 	if err := formatter.Format(result.Signals, &buf); err != nil {
 		return nil, nil, redactErr(fmt.Errorf("formatting failed: %w", err))
@@ -257,51 +214,17 @@ func handleReport(ctx context.Context, _ *mcp.CallToolRequest, input ReportInput
 		return nil, nil, redactErr(err)
 	}
 
-	// Parse collectors.
-	var collectors []string
-	if input.Collectors != "" {
-		collectors = splitAndTrim(input.Collectors)
-	}
-
-	// Load and merge config.
-	fileCfg, err := config.Load(pathInfo.AbsPath)
+	scanCfg, _, err := buildMCPScanConfig(pathInfo, mcpScanParams{
+		Collectors:        input.Collectors,
+		ExcludeCollectors: input.ExcludeCollectors,
+		Exclude:           input.Exclude,
+		Paths:             input.Paths,
+		IncludeIgnored:    input.IncludeIgnored,
+		GitDepth:          input.GitDepth,
+		GitSince:          input.GitSince,
+	})
 	if err != nil {
-		return nil, nil, redactErr(fmt.Errorf("failed to load config: %w", err))
-	}
-
-	scanCfg := signal.ScanConfig{
-		RepoPath:   pathInfo.AbsPath,
-		Collectors: collectors,
-	}
-	scanCfg = config.Merge(fileCfg, scanCfg)
-
-	// Set GitRoot for subdirectory scans.
-	if pathInfo.GitRoot != pathInfo.AbsPath {
-		if scanCfg.CollectorOpts == nil {
-			scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-		}
-		for _, name := range []string{"todos", "gitlog", "lotteryrisk"} {
-			co := scanCfg.CollectorOpts[name]
-			co.GitRoot = pathInfo.GitRoot
-			scanCfg.CollectorOpts[name] = co
-		}
-	}
-
-	// Apply git-depth and git-since.
-	if input.GitDepth > 0 || input.GitSince != "" {
-		if scanCfg.CollectorOpts == nil {
-			scanCfg.CollectorOpts = make(map[string]signal.CollectorOpts)
-		}
-		for _, name := range []string{"gitlog", "lotteryrisk"} {
-			co := scanCfg.CollectorOpts[name]
-			if input.GitDepth > 0 && co.GitDepth == 0 {
-				co.GitDepth = input.GitDepth
-			}
-			if input.GitSince != "" && co.GitSince == "" {
-				co.GitSince = input.GitSince
-			}
-			scanCfg.CollectorOpts[name] = co
-		}
+		return nil, nil, redactErr(err)
 	}
 
 	// Create and run pipeline.
@@ -319,6 +242,14 @@ func handleReport(ctx context.Context, _ *mcp.CallToolRequest, input ReportInput
 	result, err := p.Run(ctx)
 	if err != nil {
 		return nil, nil, redactErr(fmt.Errorf("report failed: %w", err))
+	}
+
+	pipeline.BoostColocatedSignals(result.Signals)
+	if h, hErr := state.LoadHistoryAuto(pathInfo.AbsPath, ""); hErr == nil && h != nil {
+		if result.Metrics == nil {
+			result.Metrics = make(map[string]any)
+		}
+		result.Metrics["_history"] = h
 	}
 
 	// Parse sections.
@@ -409,7 +340,7 @@ func handleDocs(_ context.Context, _ *mcp.CallToolRequest, input DocsInput) (*mc
 
 	var buf bytes.Buffer
 	if input.Update {
-		if err := docs.Update(pathInfo.AbsPath+"/AGENTS.md", analysis, &buf); err != nil {
+		if err := docs.Update(filepath.Join(pathInfo.AbsPath, "AGENTS.md"), analysis, &buf); err != nil {
 			return nil, nil, redactErr(fmt.Errorf("update failed: %w", err))
 		}
 	} else {
@@ -423,6 +354,172 @@ func handleDocs(_ context.Context, _ *mcp.CallToolRequest, input DocsInput) (*mc
 			&mcp.TextContent{Text: buf.String()},
 		},
 	}, nil, nil
+}
+
+type mcpScanParams struct {
+	Collectors        string
+	ExcludeCollectors string
+	Format            string
+	Exclude           []string
+	Paths             []string
+	IncludeIgnored    bool
+	GitDepth          int
+	GitSince          string
+}
+
+func buildMCPScanConfig(pathInfo *PathInfo, p mcpScanParams) (signal.ScanConfig, *config.Config, error) {
+	var collectors []string
+	if p.Collectors != "" {
+		collectors = splitAndTrim(p.Collectors)
+	}
+	collectors = excludeCollectorNames(collectors, p.ExcludeCollectors)
+
+	fileCfg, err := config.LoadEffective(pathInfo.AbsPath)
+	if err != nil {
+		return signal.ScanConfig{}, nil, fmt.Errorf("failed to load config: %w", err)
+	}
+
+	scanCfg := signal.ScanConfig{
+		RepoPath:        pathInfo.AbsPath,
+		Collectors:      collectors,
+		OutputFormat:    p.Format,
+		ExcludePatterns: p.Exclude,
+	}
+	scanCfg = config.Merge(fileCfg, scanCfg)
+	applyMCPOpts(&scanCfg, pathInfo, p)
+	filterMCPDisabledCollectors(&scanCfg, fileCfg)
+	return scanCfg, fileCfg, nil
+}
+
+func applyMCPOpts(cfg *signal.ScanConfig, pathInfo *PathInfo, p mcpScanParams) {
+	if cfg.CollectorOpts == nil {
+		cfg.CollectorOpts = make(map[string]signal.CollectorOpts)
+	}
+	all := collector.List()
+	applyMCPGitRoot(cfg, pathInfo, all)
+	applyMCPGitWindow(cfg, p.GitDepth, p.GitSince)
+	applyMCPFileOpts(cfg, p.Paths, p.IncludeIgnored, all)
+}
+
+func applyMCPGitRoot(cfg *signal.ScanConfig, pathInfo *PathInfo, all []string) {
+	if pathInfo.GitRoot == pathInfo.AbsPath {
+		return
+	}
+	for _, name := range all {
+		co := cfg.CollectorOpts[name]
+		co.GitRoot = pathInfo.GitRoot
+		cfg.CollectorOpts[name] = co
+	}
+}
+
+func applyMCPGitWindow(cfg *signal.ScanConfig, gitDepth int, gitSince string) {
+	if gitDepth <= 0 && gitSince == "" {
+		return
+	}
+	for _, name := range []string{"gitlog", "lotteryrisk"} {
+		co := cfg.CollectorOpts[name]
+		if gitDepth > 0 && co.GitDepth == 0 {
+			co.GitDepth = gitDepth
+		}
+		if gitSince != "" && co.GitSince == "" {
+			co.GitSince = gitSince
+		}
+		cfg.CollectorOpts[name] = co
+	}
+}
+
+func applyMCPFileOpts(cfg *signal.ScanConfig, paths []string, includeIgnored bool, all []string) {
+	if len(paths) == 0 && !includeIgnored {
+		return
+	}
+	for _, name := range all {
+		co := cfg.CollectorOpts[name]
+		if len(paths) > 0 {
+			co.IncludePatterns = append(co.IncludePatterns, paths...)
+		}
+		if includeIgnored {
+			co.IncludeIgnored = true
+		}
+		cfg.CollectorOpts[name] = co
+	}
+}
+
+func excludeCollectorNames(include []string, exclude string) []string {
+	if exclude == "" {
+		return include
+	}
+	skip := make(map[string]bool)
+	for _, name := range splitAndTrim(exclude) {
+		skip[name] = true
+	}
+	if len(include) == 0 {
+		include = collector.List()
+	}
+	out := make([]string, 0, len(include))
+	for _, name := range include {
+		if !skip[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func filterMCPDisabledCollectors(cfg *signal.ScanConfig, fileCfg *config.Config) {
+	if fileCfg == nil || len(fileCfg.Collectors) == 0 || len(cfg.Collectors) > 0 {
+		return
+	}
+	hasDisabled := false
+	for _, cc := range fileCfg.Collectors {
+		if cc.Enabled != nil && !*cc.Enabled {
+			hasDisabled = true
+			break
+		}
+	}
+	if !hasDisabled {
+		return
+	}
+	for _, name := range collector.List() {
+		if fc, ok := fileCfg.Collectors[name]; ok && fc.Enabled != nil && !*fc.Enabled {
+			continue
+		}
+		cfg.Collectors = append(cfg.Collectors, name)
+	}
+}
+
+func applyMCPPostFilters(signals []signal.RawSignal, absPath string, fileCfg *config.Config, input ScanInput, maxIssues int) []signal.RawSignal {
+	if !input.NoBaseline {
+		if blState, err := baseline.Load(absPath); err == nil && blState != nil {
+			signals, _ = pipeline.FilterSuppressed(signals, blState, "str-")
+		}
+	}
+	if fileCfg.BeadsAware == nil || *fileCfg.BeadsAware {
+		if existing, err := beads.LoadBeads(absPath); err == nil && existing != nil {
+			signals = beads.FilterAgainstExisting(signals, existing)
+		}
+	}
+	if input.MinConfidence > 0 {
+		var filtered []signal.RawSignal
+		for _, sig := range signals {
+			if sig.Confidence >= input.MinConfidence {
+				filtered = append(filtered, sig)
+			}
+		}
+		signals = filtered
+	}
+	if input.Kind != "" {
+		kinds := make(map[string]bool)
+		for _, k := range splitAndTrim(input.Kind) {
+			kinds[strings.ToLower(k)] = true
+		}
+		var filtered []signal.RawSignal
+		for _, sig := range signals {
+			if kinds[sig.Kind] {
+				filtered = append(filtered, sig)
+			}
+		}
+		signals = filtered
+	}
+	return pipeline.ApplyMaxIssues(signals, maxIssues)
 }
 
 // splitAndTrim splits a comma-separated string and trims whitespace from each element.
