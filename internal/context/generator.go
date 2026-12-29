@@ -217,6 +217,10 @@ func formatKindLabel(kind string) string {
 		return "Complex Functions"
 	case "vulnerable-dependency":
 		return "Vulnerable Dependencies"
+	case "unpinned-action":
+		return "Unpinned GitHub Actions"
+	case "eol-base-image":
+		return "EOL Base Images"
 	default:
 		return strings.ToUpper(kind[:1]) + kind[1:]
 	}

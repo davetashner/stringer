@@ -56,8 +56,8 @@ var knownCollectors = map[string]collectorMeta{
 		ConfigFields: []string{"lottery_risk_threshold", "directory_depth", "max_blame_files"},
 	},
 	"vuln": {
-		Description:  "Detects known vulnerabilities via OSV.dev across Go, npm, Maven, Cargo, NuGet, and Python",
-		SignalKinds:  []string{"vulnerable-dependency"},
+		Description:  "Detects known vulnerabilities via OSV.dev across Go, npm, Maven, Cargo, NuGet, Python, PHP, Swift, Scala, Elixir, and GitHub Actions, plus unpinned Actions and EOL Dockerfile base images",
+		SignalKinds:  []string{"vulnerable-dependency", "unpinned-action", "eol-base-image"},
 		ConfigFields: []string{},
 	},
 	"dephealth": {
