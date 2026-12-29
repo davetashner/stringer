@@ -13,7 +13,7 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/davetashner/stringer/badge)](https://securityscorecards.dev/viewer/?uri=github.com/davetashner/stringer)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/11942/badge?v=2)](https://www.bestpractices.dev/projects/11942)
 
-> **v1.12.0** brings `.gitignore`-aware scanning (`--include-ignored` to opt back in), read-only XDG scan history (no untracked `.stringer/` writes in scanned repos), `pnpm-lock.yaml` and `yarn.lock` CVE resolution, a `vulnerabilities` section in `stringer report`, CLI/MCP scan parity (`-e/--exclude`, `--include-demo-paths`, `--include-ignored`), `.gitattributes` generated-file churn filtering, e2e-covered UI component down-ranking, 3.5× faster monorepo `dephealth` via registry response caching, and zero keyword-led JS/Java complexity or `.d.ts` dead-code false positives. Evaluated across 11 pinned repositories in [docs/research/benchmark-2026-12.md](docs/research/benchmark-2026-12.md). Full details in the [release notes](https://github.com/davetashner/stringer/releases/latest).
+> **v1.13.0** expands the `vuln` collector with exact Python lockfile CVE resolution (`uv.lock` and `poetry.lock`), GitHub Actions workflow vulnerability & unpinned mutable branch (`@main`/`@master`/`@HEAD`) supply-chain checks, and `Dockerfile`/`Containerfile` end-of-life base image detection — building on v1.12.0's `.gitignore`-aware scanning, read-only XDG scan history, `pnpm-lock.yaml`/`yarn.lock` resolution, and 3.5× faster monorepo scanning ([benchmark-2026-12.md](docs/research/benchmark-2026-12.md)). Full details in the [release notes](https://github.com/davetashner/stringer/releases/latest).
 
 **Codebase archaeology for developers and AI agents.** Stringer scans a repo for the tech debt already recorded in it — TODOs, vulnerable dependencies, single-owner code, complexity hotspots, stale branches — and turns it into structured output you can act on.
 
@@ -45,7 +45,7 @@ Stringer runs fifteen collectors in one command, scores each finding by confiden
 | Collector | What it finds |
 |-----------|---------------|
 | `todos` | `TODO`, `FIXME`, `HACK`, `XXX`, `BUG`, `OPTIMIZE` comments, enriched with git blame author and age |
-| `vuln` | Known CVEs via [OSV.dev](https://osv.dev/) across 11 ecosystems (Go, npm, Maven, Gradle, Cargo, .NET incl. Central Package Management, Python, Composer, Swift, sbt, Mix) — no language toolchains required |
+| `vuln` | Known CVEs via [OSV.dev](https://osv.dev/) across 12 ecosystems (Go, npm, Maven, Gradle, Cargo, .NET incl. Central Package Management, Python incl. `uv.lock`/`poetry.lock`, Composer, Swift, sbt, Mix, GitHub Actions), plus unpinned third-party Actions and EOL Dockerfile base images — no language toolchains required |
 | `dephealth` | Archived, deprecated, and stale dependencies across 11 ecosystems |
 | `lotteryrisk` | Directories where one author owns most of the code, weighted by recency |
 | `complexity` | Complex functions via Go AST analysis (or heuristics for other languages), cross-referenced with churn |
