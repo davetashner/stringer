@@ -110,9 +110,15 @@ func (c *realOSVClient) QueryBatch(ctx context.Context, queries []PackageQuery) 
 
 		items := make([]osvQueryItem, len(batch))
 		for i, q := range batch {
+			// OSV.dev does not evaluate ECOSYSTEM version ranges server-side for
+			// GitHub Actions; query unversioned and filter ranges client-side.
+			ver := q.Version
+			if q.Ecosystem == "GitHub Actions" {
+				ver = ""
+			}
 			items[i] = osvQueryItem{
 				Package: osvPackage{Name: q.Name, Ecosystem: q.Ecosystem},
-				Version: q.Version,
+				Version: ver,
 			}
 		}
 
@@ -135,9 +141,13 @@ func (c *realOSVClient) QueryBatch(ctx context.Context, queries []PackageQuery) 
 			// silently truncates results (stringer-kgr).
 			token := r.NextPageToken
 			for page := 0; token != "" && page < osvMaxPages; page++ {
+				pageVer := q.Version
+				if q.Ecosystem == "GitHub Actions" {
+					pageVer = ""
+				}
 				pageResults, pageErr := c.postBatchQuery(ctx, []osvQueryItem{{
 					Package:   osvPackage{Name: q.Name, Ecosystem: q.Ecosystem},
-					Version:   q.Version,
+					Version:   pageVer,
 					PageToken: token,
 				}})
 				if pageErr != nil {
@@ -196,6 +206,9 @@ func (c *realOSVClient) QueryBatch(ctx context.Context, queries []PackageQuery) 
 	for _, h := range hits {
 		vuln := vulnCache[h.vulnID]
 		if vuln == nil {
+			continue
+		}
+		if h.query.Ecosystem == "GitHub Actions" && !osvGitHubActionAffected(vuln, h.query.Name, h.query.Version) {
 			continue
 		}
 
@@ -355,7 +368,7 @@ type osvBatchRequest struct {
 
 type osvQueryItem struct {
 	Package   osvPackage `json:"package"`
-	Version   string     `json:"version"`
+	Version   string     `json:"version,omitempty"`
 	PageToken string     `json:"page_token,omitempty"`
 }
 
@@ -392,8 +405,14 @@ type osvSeverity struct {
 }
 
 type osvAffected struct {
-	Package osvPackage `json:"package"`
-	Ranges  []osvRange `json:"ranges"`
+	Package          osvPackage           `json:"package"`
+	Ranges           []osvRange           `json:"ranges"`
+	Versions         []string             `json:"versions,omitempty"`
+	DatabaseSpecific *osvDatabaseSpecific `json:"database_specific,omitempty"`
+}
+
+type osvDatabaseSpecific struct {
+	LastKnownAffectedVersionRange string `json:"last_known_affected_version_range,omitempty"`
 }
 
 type osvRange struct {
@@ -402,6 +421,7 @@ type osvRange struct {
 }
 
 type osvEvent struct {
-	Introduced string `json:"introduced,omitempty"`
-	Fixed      string `json:"fixed,omitempty"`
+	Introduced   string `json:"introduced,omitempty"`
+	Fixed        string `json:"fixed,omitempty"`
+	LastAffected string `json:"last_affected,omitempty"`
 }
