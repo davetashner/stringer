@@ -4,6 +4,8 @@
 package collectors
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -356,4 +358,168 @@ func TestParseRequirementLine_NoOperator(t *testing.T) {
 func TestParseRequirementLine_EmptyVersion(t *testing.T) {
 	q := parseRequirementLine("requests==")
 	assert.Nil(t, q)
+}
+
+// --- parseUvLock tests ---
+
+func TestParseUvLock_RegistryAndLocalSkip(t *testing.T) {
+	data := []byte(`version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "my-app"
+version = "0.1.0"
+source = { virtual = "." }
+
+[[package]]
+name = "my-editable"
+version = "0.2.0"
+source = { editable = "packages/sub" }
+
+[[package]]
+name = "my-local-dir"
+version = "0.3.0"
+source = { directory = "../shared" }
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "urllib3"
+version = "2.2.3"
+source = { registry = "https://pypi.org/simple" }
+`)
+	queries, err := parseUvLock(data)
+	require.NoError(t, err)
+	require.Len(t, queries, 2)
+
+	byName := make(map[string]PackageQuery)
+	for _, q := range queries {
+		assert.Equal(t, "PyPI", q.Ecosystem)
+		assert.False(t, q.IsRange)
+		assert.False(t, q.Dev)
+		byName[q.Name] = q
+	}
+	assert.Equal(t, "2.32.3", byName["requests"].Version)
+	assert.Equal(t, "2.2.3", byName["urllib3"].Version)
+	assert.NotContains(t, byName, "my-app")
+	assert.NotContains(t, byName, "my-editable")
+	assert.NotContains(t, byName, "my-local-dir")
+}
+
+func TestParseUvLock_MalformedTOML(t *testing.T) {
+	_, err := parseUvLock([]byte("[[package\nbroken"))
+	assert.Error(t, err)
+}
+
+// --- parsePoetryLock tests ---
+
+func TestParsePoetryLock_V1CategoryAndV2Groups(t *testing.T) {
+	data := []byte(`[[package]]
+name = "requests"
+version = "2.32.3"
+category = "main"
+
+[[package]]
+name = "pytest"
+version = "8.3.4"
+category = "dev"
+
+[[package]]
+name = "ruff"
+version = "0.8.0"
+groups = ["dev", "lint"]
+
+[[package]]
+name = "pydantic"
+version = "2.10.2"
+groups = ["main", "dev"]
+
+[[package]]
+name = "shared-pkg"
+version = "1.0.0"
+groups = ["dev"]
+
+[[package]]
+name = "shared-pkg"
+version = "1.0.0"
+groups = ["main"]
+
+[[package]]
+name = "local-lib"
+version = "0.1.0"
+groups = ["main"]
+
+[package.source]
+type = "directory"
+url = "packages/local-lib"
+`)
+	queries, err := parsePoetryLock(data)
+	require.NoError(t, err)
+	require.Len(t, queries, 5)
+
+	byName := make(map[string]PackageQuery)
+	for _, q := range queries {
+		assert.Equal(t, "PyPI", q.Ecosystem)
+		assert.False(t, q.IsRange)
+		byName[q.Name] = q
+	}
+
+	assert.Equal(t, "2.32.3", byName["requests"].Version)
+	assert.False(t, byName["requests"].Dev)
+
+	assert.Equal(t, "8.3.4", byName["pytest"].Version)
+	assert.True(t, byName["pytest"].Dev)
+
+	assert.Equal(t, "0.8.0", byName["ruff"].Version)
+	assert.True(t, byName["ruff"].Dev)
+
+	assert.Equal(t, "2.10.2", byName["pydantic"].Version)
+	assert.False(t, byName["pydantic"].Dev)
+
+	assert.Equal(t, "1.0.0", byName["shared-pkg"].Version)
+	assert.False(t, byName["shared-pkg"].Dev, "prod occurrence must win over dev")
+
+	assert.NotContains(t, byName, "local-lib")
+}
+
+func TestParsePoetryLock_MalformedTOML(t *testing.T) {
+	_, err := parsePoetryLock([]byte("[[package\nbroken"))
+	assert.Error(t, err)
+}
+
+// --- parsePythonQueries precedence tests ---
+
+func TestParsePythonQueries_LockfilePrecedence(t *testing.T) {
+	t.Run("uv.lock beats poetry.lock and pyproject.toml", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pyproject.toml"), []byte("[project]\ndependencies = [\"requests>=2.20.0\"]\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "poetry.lock"), []byte("[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "uv.lock"), []byte("[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\nsource = { registry = \"https://pypi.org/simple\" }\n"), 0o600))
+
+		file, qs := parsePythonQueries(dir)
+		assert.Equal(t, "uv.lock", file)
+		require.Len(t, qs, 1)
+		assert.Equal(t, "2.32.3", qs[0].Version)
+		assert.False(t, qs[0].IsRange)
+	})
+
+	t.Run("poetry.lock beats requirements.txt and pyproject.toml", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("requests>=2.20.0\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "poetry.lock"), []byte("[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\ngroups = [\"main\"]\n"), 0o600))
+
+		file, qs := parsePythonQueries(dir)
+		assert.Equal(t, "poetry.lock", file)
+		require.Len(t, qs, 1)
+		assert.Equal(t, "2.31.0", qs[0].Version)
+		assert.False(t, qs[0].IsRange)
+	})
 }

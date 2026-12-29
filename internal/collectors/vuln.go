@@ -58,9 +58,12 @@ type VulnCollector struct {
 // Name returns the collector name used for registration and filtering.
 func (c *VulnCollector) Name() string { return "vuln" }
 
-// Collect parses dependency manifests (go.mod, pom.xml, build.gradle/kts, Cargo.toml, *.csproj,
-// requirements.txt, pyproject.toml, package.json) in repoPath, queries OSV.dev for known
-// vulnerabilities, and returns signals with severity-based confidence scoring.
+// Collect parses dependency manifests (go.mod, pom.xml, build.gradle/kts, Cargo.lock/Cargo.toml,
+// *.csproj, uv.lock/poetry.lock/requirements.txt/pyproject.toml, package-lock.json/pnpm-lock.yaml/
+// yarn.lock/package.json, composer.lock/composer.json, Package.swift, build.sbt, mix.exs, and
+// .github/workflows/*.yml) in repoPath, queries OSV.dev for known vulnerabilities, checks for
+// unpinned third-party GitHub Actions and EOL Dockerfile base images, and returns signals with
+// severity-based confidence scoring.
 func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signal.CollectorOpts) ([]signal.RawSignal, error) {
 	// Gather queries from Go manifest (fatal on parse error).
 	goQueries, err := parseGoModQueries(repoPath)
@@ -95,6 +98,16 @@ func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signa
 
 	// Gather queries from Elixir manifest (non-fatal on parse error).
 	mixFile, mixQueries := parseMixQueries(repoPath)
+
+	// Gather GitHub Actions workflow queries and static supply-chain signals.
+	ghaQueries, ghaStaticSignals := scanGitHubWorkflows(repoPath)
+
+	// Gather static EOL base image signals from Dockerfiles / Containerfiles.
+	dockerStaticSignals := scanDockerfiles(repoPath)
+
+	var staticSignals []signal.RawSignal
+	staticSignals = append(staticSignals, ghaStaticSignals...)
+	staticSignals = append(staticSignals, dockerStaticSignals...)
 
 	// Build combined query list with file/ecosystem tracking.
 	// fileMap tracks which manifest a query came from; used for dedup and signal emission.
@@ -182,9 +195,20 @@ func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signa
 			queries = append(queries, q)
 		}
 	}
+	for _, gq := range ghaQueries {
+		key := gq.query.Ecosystem + "|" + gq.query.Name + "|" + gq.query.Version
+		if _, exists := fileMap[key]; !exists {
+			fileMap[key] = queryMeta{filePath: gq.filePath, ecosystem: "GitHub Actions"}
+			queries = append(queries, gq.query)
+		}
+	}
 
 	if len(queries) == 0 {
-		return nil, nil
+		if len(staticSignals) == 0 {
+			return nil, nil
+		}
+		c.metrics = &VulnMetrics{TotalVulns: len(staticSignals)}
+		return staticSignals, nil
 	}
 
 	client := c.osv
@@ -198,8 +222,14 @@ func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signa
 		// scan that silently reports nothing looks like a clean bill of
 		// health (stringer-kgr).
 		slog.Warn("vuln scan unavailable — dependencies were NOT checked for vulnerabilities", "error", err)
-		c.metrics = &VulnMetrics{Unavailable: true}
-		return nil, nil
+		c.metrics = &VulnMetrics{
+			Unavailable: true,
+			TotalVulns:  len(staticSignals),
+		}
+		if len(staticSignals) == 0 {
+			return nil, nil
+		}
+		return staticSignals, nil
 	}
 
 	var signals []signal.RawSignal
@@ -311,6 +341,9 @@ func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signa
 		if meta.ecosystem == "Hex" {
 			tags = append(tags, "elixir")
 		}
+		if meta.ecosystem == "GitHub Actions" {
+			tags = append(tags, "github-actions")
+		}
 		if cve != "" {
 			tags = append(tags, cve)
 		}
@@ -347,6 +380,7 @@ func (c *VulnCollector) Collect(ctx context.Context, repoPath string, opts signa
 		})
 	}
 
+	signals = append(signals, staticSignals...)
 	metrics.TotalVulns = len(signals)
 	c.metrics = metrics
 	return signals, nil
@@ -571,12 +605,19 @@ func parseCsprojQueries(repoPath string) (string, []PackageQuery) {
 	return filePath, queries
 }
 
-// parsePythonQueries reads requirements.txt and/or pyproject.toml and returns the
-// chosen filename and PackageQuery entries for OSV lookup.
+// parsePythonQueries reads uv.lock, poetry.lock (preferred: resolved exact
+// versions), requirements.txt, or pyproject.toml and returns the chosen
+// filename and PackageQuery entries for OSV lookup.
 // Returns "", nil if no Python manifest exists or on parse error (non-fatal).
-// If both files exist, requirements.txt takes precedence (it's the lockfile equivalent).
 func parsePythonQueries(repoPath string) (string, []PackageQuery) {
-	// Try requirements.txt first (more common, often pinned).
+	if file, queries := loadSingleLockfile(repoPath, "uv.lock", parseUvLock); len(queries) > 0 {
+		return file, queries
+	}
+	if file, queries := loadSingleLockfile(repoPath, "poetry.lock", parsePoetryLock); len(queries) > 0 {
+		return file, queries
+	}
+
+	// Fall back to requirements.txt (more common, often pinned).
 	data, err := FS.ReadFile(filepath.Join(repoPath, "requirements.txt"))
 	if err == nil {
 		queries, parseErr := parsePythonRequirements(data)

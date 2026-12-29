@@ -20,10 +20,9 @@ import (
 // --- Lockfiles ---
 //
 // A lockfile records the versions actually installed, so its entries are
-// exact and take precedence over manifest ranges. Cargo.lock and
-// composer.lock are parsed here; package-lock.json lives in vuln_npm.go.
-// yarn.lock, pnpm-lock.yaml, poetry.lock, uv.lock, mix.lock and
-// packages.lock.json are not parsed yet (stringer-nxx.2 follow-up).
+// exact and take precedence over manifest ranges. Cargo.lock, composer.lock,
+// uv.lock, and poetry.lock are parsed here; package-lock.json, pnpm-lock.yaml,
+// and yarn.lock live in vuln_npm.go / vuln_npm_lockfiles.go.
 
 // cargoLockFile is the subset of Cargo.lock needed for version resolution.
 type cargoLockFile struct {
@@ -103,6 +102,126 @@ func parseComposerLock(data []byte) ([]PackageQuery, error) {
 		}
 	}
 	return queries, nil
+}
+
+// uvLockFile is the subset of uv.lock needed for exact version resolution.
+type uvLockFile struct {
+	Package []struct {
+		Name    string `toml:"name"`
+		Version string `toml:"version"`
+		Source  struct {
+			Registry  string `toml:"registry"`
+			Virtual   string `toml:"virtual"`
+			Editable  string `toml:"editable"`
+			Directory string `toml:"directory"`
+			Path      string `toml:"path"`
+		} `toml:"source"`
+	} `toml:"package"`
+}
+
+// parseUvLock parses a uv.lock file and returns one exact PyPI PackageQuery
+// per resolved non-local package (deduplicated by name+version). Virtual,
+// editable, directory, and path workspace members are skipped so local source
+// packages are never queried against PyPI.
+func parseUvLock(data []byte) ([]PackageQuery, error) {
+	var lock uvLockFile
+	if err := toml.Unmarshal(data, &lock); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool)
+	var queries []PackageQuery
+	for _, p := range lock.Package {
+		name := strings.TrimSpace(p.Name)
+		version := strings.TrimSpace(p.Version)
+		if name == "" || version == "" {
+			continue
+		}
+		if p.Source.Virtual != "" || p.Source.Editable != "" ||
+			p.Source.Directory != "" || p.Source.Path != "" {
+			continue
+		}
+		key := name + "|" + version
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		queries = append(queries, PackageQuery{
+			Ecosystem: "PyPI",
+			Name:      name,
+			Version:   version,
+		})
+	}
+	return queries, nil
+}
+
+// poetryLockFile is the subset of poetry.lock (Poetry 1.x and 2.x) needed for
+// exact version resolution and dev-group reachability classification.
+type poetryLockFile struct {
+	Package []struct {
+		Name     string   `toml:"name"`
+		Version  string   `toml:"version"`
+		Category string   `toml:"category"`
+		Groups   []string `toml:"groups"`
+		Source   struct {
+			Type string `toml:"type"`
+		} `toml:"source"`
+	} `toml:"package"`
+}
+
+// parsePoetryLock parses a poetry.lock file and returns one exact PyPI
+// PackageQuery per resolved non-local package. Entries belonging exclusively
+// to non-main groups (Poetry 1.2+/2.x `groups`) or `category = "dev"` (Poetry
+// 1.x) are marked Dev: true; if the same name+version appears in both prod
+// and dev groups, prod wins.
+func parsePoetryLock(data []byte) ([]PackageQuery, error) {
+	var lock poetryLockFile
+	if err := toml.Unmarshal(data, &lock); err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]int)
+	var queries []PackageQuery
+	for _, p := range lock.Package {
+		name := strings.TrimSpace(p.Name)
+		version := strings.TrimSpace(p.Version)
+		if name == "" || version == "" {
+			continue
+		}
+		srcType := strings.ToLower(strings.TrimSpace(p.Source.Type))
+		if srcType == "directory" || srcType == "file" {
+			continue
+		}
+
+		isDev := poetryPackageIsDev(p.Category, p.Groups)
+		key := name + "|" + version
+		if idx, exists := seen[key]; exists {
+			if !isDev {
+				queries[idx].Dev = false
+			}
+			continue
+		}
+		seen[key] = len(queries)
+		queries = append(queries, PackageQuery{
+			Ecosystem: "PyPI",
+			Name:      name,
+			Version:   version,
+			Dev:       isDev,
+		})
+	}
+	return queries, nil
+}
+
+func poetryPackageIsDev(category string, groups []string) bool {
+	if len(groups) > 0 {
+		for _, g := range groups {
+			if strings.EqualFold(strings.TrimSpace(g), "main") {
+				return false
+			}
+		}
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(category), "dev")
 }
 
 // --- Workspaces ---
