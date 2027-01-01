@@ -187,7 +187,7 @@ public record struct Eta(int X);
 public abstract partial class Theta { }
 private class Iota { }
 `
-	syms := extractSymbols(content, "A.cs", ".cs", false)
+	syms := extractSymbols(content, "A.cs", ".cs", false, extractContext{})
 	var types []string
 	exported := map[string]bool{}
 	for _, s := range syms {

@@ -790,7 +790,7 @@ type myPrivate struct {
 	x int
 }
 `
-	syms := extractSymbols(content, "types.go", ".go", false)
+	syms := extractSymbols(content, "types.go", ".go", false, extractContext{})
 
 	names := make(map[string]bool)
 	for _, s := range syms {
@@ -810,7 +810,7 @@ func (s *Server) method() {}
 
 func privateFunc() {}
 `
-	syms := extractSymbols(content, "funcs.go", ".go", false)
+	syms := extractSymbols(content, "funcs.go", ".go", false, extractContext{})
 
 	names := make(map[string]bool)
 	for _, s := range syms {
@@ -839,7 +839,7 @@ trait MyTrait {
     fn method(&self);
 }
 `
-	syms := extractSymbols(content, "lib.rs", ".rs", false)
+	syms := extractSymbols(content, "lib.rs", ".rs", false, extractContext{})
 
 	symMap := make(map[string]symbolDef)
 	for _, s := range syms {
