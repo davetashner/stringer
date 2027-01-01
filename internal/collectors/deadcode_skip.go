@@ -203,7 +203,7 @@ func symbolExported(name, line, ext string) bool {
 // deadCodeEntryFiles are file names that mark an application entry point
 // anywhere in the tree; deadCodeRootEntryNames only count at the repo root.
 var (
-	deadCodeEntryFiles     = map[string]bool{"main.go": true, "Program.cs": true}
+	deadCodeEntryFiles     = map[string]bool{"main.go": true, "Program.cs": true, "project.godot": true}
 	deadCodeRootEntryNames = map[string]bool{
 		"__main__.py": true, "manage.py": true, "app.py": true, "main.py": true,
 		"artisan": true, "cmd": true, "bin": true,

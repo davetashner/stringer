@@ -153,8 +153,8 @@ func isExported(name, ext string) bool {
 		// Handled by the pub keyword detection in extractSymbols.
 		// Default to exported; the caller sets this from regex context.
 		return true
-	case ".py", ".rb":
-		// Python/Ruby: underscore prefix = private convention.
+	case ".py", ".rb", ".gd":
+		// Python/Ruby/GDScript: underscore prefix = private convention.
 		return !strings.HasPrefix(name, "_")
 	case ".java":
 		// Java: assume public unless lowercase first char (unusual).
@@ -191,13 +191,15 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 	var files []fileContents
 	var fileCount int
 	hasEntryPoint := false
+	svelteKitDirs := make(map[string]bool)
+	godotDirs := make(map[string]bool)
 
 	err := walkRepoFiles(ctx, repoPath, opts, excludes, func(relPath string) {
 		if isEntryPointPath(relPath, true) {
 			hasEntryPoint = true
 		}
 	}, func(path, relPath string, _ os.DirEntry) error {
-		if isEntryPointPath(relPath, false) {
+		if isEntryPointPath(relPath, false) && isRegularFile(path) {
 			hasEntryPoint = true
 		}
 
@@ -207,8 +209,14 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 		if strings.HasSuffix(strings.ToLower(relPath), ".d.ts") {
 			return nil
 		}
-		// Must be a supported language (has either function or type patterns).
-		if extToSpec[ext] == nil && typePatterns[ext] == nil {
+		refOnly := isReferenceOnlyExt(ext)
+		// Must be a supported language (has either function or type patterns)
+		// or a reference-only file (Godot scenes/resources, Svelte components).
+		if !refOnly && deadCodeSpec(ext) == nil && typePatterns[ext] == nil {
+			return nil
+		}
+
+		if !isRegularFile(path) {
 			return nil
 		}
 
@@ -216,13 +224,31 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 			return nil
 		}
 
-		if isGeneratedFile(path) {
+		if !refOnly && isGeneratedFile(path) {
 			return nil
 		}
 
-		fileCount++
-		if fileCount > fileCap {
+		if fileCount >= fileCap {
 			return fmt.Errorf("file count exceeds cap (%d)", fileCap)
+		}
+		fileCount++
+
+		if opts.ProgressFunc != nil && fileCount%500 == 0 {
+			opts.ProgressFunc(fmt.Sprintf("deadcode: scanned %d files", fileCount))
+		}
+
+		// Scenes and components only contribute references.
+		if refOnly {
+			refs, readErr := readReferenceOnlyContent(path, ext)
+			if readErr != nil {
+				return nil
+			}
+			files = append(files, fileContents{
+				relPath: relPath,
+				content: refs,
+				isTest:  isComplexityTestFile(relPath),
+			})
+			return nil
 		}
 
 		// Read file content.
@@ -241,20 +267,20 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 			content: content,
 			isTest:  testFile,
 		})
-		if testFile && !opts.IncludeTests {
+		if (testFile && !opts.IncludeTests) || isGodotAddon(relPath) {
 			return nil
 		}
 
 		// Extract symbols.
-		syms := extractSymbols(content, relPath, ext, opts.IncludeTests)
+		ec := extractContext{
+			inSvelteKitHooks: isSvelteKitHooksPath(repoPath, relPath, svelteKitDirs),
+			inGodotProject:   ext == ".cs" && isGodotProjectPath(repoPath, relPath, godotDirs),
+		}
+		syms := extractSymbols(content, relPath, ext, opts.IncludeTests, ec)
 		for i := range syms {
 			syms[i].InTest = testFile
 		}
 		symbols = append(symbols, syms...)
-
-		if opts.ProgressFunc != nil && fileCount%500 == 0 {
-			opts.ProgressFunc(fmt.Sprintf("deadcode: scanned %d files", fileCount))
-		}
 
 		return nil
 	})
@@ -354,9 +380,30 @@ func (c *DeadCodeCollector) Collect(ctx context.Context, repoPath string, opts s
 	return signals, nil
 }
 
+// isRegularFile reports whether path resolves to a regular file (following
+// symlinks). Used before opening files so FIFOs, sockets, devices, or
+// directories cannot block reads indefinitely.
+func isRegularFile(path string) bool {
+	info, err := FS.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// openRegularFile verifies that path resolves to a regular file before
+// opening it, preventing blocking opens on FIFOs or special files.
+func openRegularFile(path string) (*os.File, error) {
+	info, err := FS.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
+	return FS.Open(path)
+}
+
 // readFileContent reads a file and returns its content as a string.
 func readFileContent(path string) (string, error) {
-	f, err := FS.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return "", err
 	}
@@ -376,13 +423,20 @@ func readFileContent(path string) (string, error) {
 	return sb.String(), nil
 }
 
+// extractContext carries project-level framework context for one source file.
+type extractContext struct {
+	inSvelteKitHooks bool
+	inGodotProject   bool
+}
+
 // extractSymbols finds function and type definitions in file content.
 // Definitions that are alive through a mechanism the reference search
 // cannot observe are not extracted: Rust fns inside `impl Trait for Type`
 // (dispatched through the trait), Rust test fns and #[cfg(test)] blocks
 // (unless includeTests), and functions or types registered by a
-// decorator/attribute/annotation (routes, handlers, fixtures, tests).
-func extractSymbols(content, relPath, ext string, includeTests bool) []symbolDef {
+// decorator/attribute/annotation (routes, handlers, fixtures, tests), and
+// methods a framework calls by convention (see conventionCalled).
+func extractSymbols(content, relPath, ext string, includeTests bool, ec extractContext) []symbolDef {
 	var syms []symbolDef
 	lines := strings.Split(content, "\n")
 	inInternal := strings.Contains(relPath, "internal/") || strings.HasPrefix(relPath, "internal/")
@@ -425,10 +479,11 @@ func extractSymbols(content, relPath, ext string, includeTests bool) []symbolDef
 	}
 
 	// Extract functions using existing langSpecs.
-	if spec := extToSpec[ext]; spec != nil {
+	if spec := deadCodeSpec(ext); spec != nil {
+		called := conventionCalled(content, lines, relPath, ext, ec)
 		for i, line := range lines {
 			name, _ := matchFuncStart(line, spec, i+1)
-			if name == "" || skip(i, true) {
+			if name == "" || skip(i, true) || called(i, name) {
 				continue
 			}
 			add(i, name, "unused-function")
@@ -447,6 +502,38 @@ func extractSymbols(content, relPath, ext string, includeTests bool) []symbolDef
 	}
 
 	return syms
+}
+
+// conventionCalled returns a predicate reporting whether the function name
+// declared on line i is called by a framework rather than by name:
+// object-literal callbacks and SvelteKit exports in JS/TS, and Godot engine
+// virtuals. The brace scan it needs runs at most once per file, and only when
+// a candidate shows up.
+func conventionCalled(content string, lines []string, relPath, ext string, ec extractContext) func(i int, name string) bool {
+	var scanned []bool
+	switch ext {
+	case ".js", ".jsx", ".ts", ".tsx":
+		return func(i int, name string) bool {
+			if isSvelteKitExport(name, lines[i], relPath, ec.inSvelteKitHooks) {
+				return true
+			}
+			if !jsShorthandMethod.MatchString(lines[i]) {
+				return false
+			}
+			if scanned == nil {
+				scanned = scanJSObjectLines(content, len(lines))
+			}
+			return scanned[i]
+		}
+	case ".gd":
+		return func(i int, name string) bool { return isGodotVirtual(name, lines[i], ext) }
+	case ".cs":
+		if !ec.inGodotProject {
+			return func(int, string) bool { return false }
+		}
+		return func(i int, name string) bool { return isGodotVirtual(name, lines[i], ext) }
+	}
+	return func(int, string) bool { return false }
 }
 
 // isDeadSymbol checks if a symbol has no references outside its definition.
@@ -492,7 +579,7 @@ func deadCodeConfidence(sym *symbolDef, testOnly, publicAPI bool) float64 {
 			return 0.6
 		}
 		return 0.4
-	case ".py", ".rb":
+	case ".py", ".rb", ".gd":
 		if !sym.Exported {
 			return 0.5
 		}
