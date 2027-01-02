@@ -390,3 +390,133 @@ func TestComplexityTags(t *testing.T) {
 	assert.Equal(t, []string{"complexity", "go"}, complexityTags(FunctionComplexity{}, "complexity", "go"))
 	assert.Equal(t, []string{"complexity", "test-file"}, complexityTags(FunctionComplexity{IsTest: true}, "complexity"))
 }
+
+func TestComplexityCollector_JSCallbackBoundariesDoNotSwallowProductionFunctions(t *testing.T) {
+	const prodFunc = `function handleProduction(items, mode) {
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i] > 0) {
+      if (mode === 'strict') {
+        if (items[i] % 2 === 0 && items[i] < 100) {
+          total += items[i];
+        } else if (items[i] % 3 === 0 || items[i] > 50) {
+          total += 2;
+        }
+      } else {
+        while (total < items[i]) {
+          total++;
+        }
+      }
+    }
+  }
+  return total;
+}
+`
+	for _, tc := range []struct {
+		name  string
+		close string
+	}{
+		{name: "callback closed with semicolon", close: "});\n\n"},
+		{name: "callback closed without semicolon", close: "})\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := `describe('suite', function() {
+  it('renders', function(done) {
+    for (var i = 0; i < 10; i++) {
+      if (i % 2) {
+        if (i > 5 && i < 9) {
+          done();
+        } else if (i === 3) {
+          done();
+        }
+      } else if (i === 4 || i === 6) {
+        while (i < 8) {
+          i++;
+        }
+      }
+    }
+  });
+` + tc.close + prodFunc
+
+			dir := t.TempDir()
+			writeFixture(t, dir, "mixed.js", src)
+
+			// Default mode (IncludeTests: false): describe callback is suppressed,
+			// while handleProduction MUST remain independently analyzed and emitted.
+			sigs := collectComplexity(t, dir, signal.CollectorOpts{MinComplexityScore: 1})
+			require.Len(t, sigs, 1, "production function after describe callback must be analyzed independently")
+			assert.Contains(t, sigs[0].Title, "handleProduction")
+			assert.NotContains(t, sigs[0].Tags, "test-file")
+
+			// IncludeTests: true: BOTH the describe callback AND handleProduction
+			// must be emitted separately with distinct line ranges.
+			allSigs := collectComplexity(t, dir, signal.CollectorOpts{MinComplexityScore: 1, IncludeTests: true})
+			require.Len(t, allSigs, 2, "both describe callback and subsequent production function must be detected")
+
+			var gotDescribe, gotProd *signal.RawSignal
+			for i := range allSigs {
+				switch {
+				case strings.Contains(allSigs[i].Title, `describe("suite") callback`):
+					gotDescribe = &allSigs[i]
+				case strings.Contains(allSigs[i].Title, "handleProduction"):
+					gotProd = &allSigs[i]
+				}
+			}
+			require.NotNil(t, gotDescribe, "describe callback body must be preserved")
+			require.NotNil(t, gotProd, "subsequent production function must be preserved")
+			assert.Contains(t, gotDescribe.Tags, "test-file")
+			assert.NotContains(t, gotProd.Tags, "test-file")
+			assert.Equal(t, 1, gotDescribe.Line)
+			assert.Greater(t, gotProd.Line, 15)
+		})
+	}
+}
+
+func TestExtractBraceBody_JSCallbacksAndDestructuredParams(t *testing.T) {
+	t.Run("describe callback ends at its own closing brace before next function", func(t *testing.T) {
+		lines := strings.Split(`describe('suite', function() {
+  if (a) {
+    work();
+  }
+});
+
+function prod() {
+  return 1;
+}`, "\n")
+
+		body, endIdx := extractBraceBody(lines, 0, ".js")
+		assert.Equal(t, 4, endIdx, "callback must close at line index 4, not swallow prod()")
+		assert.Equal(t, []string{"  if (a) {", "    work();", "  }"}, body)
+	})
+
+	t.Run("describe callback with destructured param ignores param braces", func(t *testing.T) {
+		lines := strings.Split(`describe('suite', function({ a, b }) {
+  if (a > b) {
+    work();
+  }
+});
+
+function prod() {
+  return 1;
+}`, "\n")
+
+		body, endIdx := extractBraceBody(lines, 0, ".js")
+		assert.Equal(t, 4, endIdx)
+		assert.Equal(t, []string{"  if (a > b) {", "    work();", "  }"}, body)
+	})
+
+	t.Run("function declaration with multiline default arrow param waits for parenDepth 0", func(t *testing.T) {
+		lines := strings.Split(`function run(cb = () => {
+  return 1;
+}) {
+  if (cb()) {
+    return 2;
+  }
+  return 0;
+}`, "\n")
+
+		body, endIdx := extractBraceBody(lines, 0, ".js")
+		assert.Equal(t, 7, endIdx)
+		assert.Equal(t, 6, len(body))
+	})
+}
