@@ -22,6 +22,8 @@ type GoFuncInfo struct {
 	Cyclomatic int // McCabe cyclomatic complexity
 	Cognitive  int // SonarSource cognitive complexity
 	MaxNesting int // maximum nesting depth
+
+	ExtractableBlocks []ExtractableBlock // bounded (30..150 line) slices for monolithic functions
 }
 
 // analyzeGoFile parses a Go file and returns complexity info for each function.
@@ -41,8 +43,8 @@ func analyzeGoFile(path string) ([]GoFuncInfo, error) {
 
 		info := GoFuncInfo{
 			Name:       fn.Name.Name,
-			StartLine:  fset.Position(fn.Pos()).Line,
-			EndLine:    fset.Position(fn.End()).Line,
+			StartLine:  goPhysicalLine(fset, fn.Pos()),
+			EndLine:    goPhysicalLine(fset, fn.End()),
 			IsExported: isGoExported(fn.Name.Name),
 			Cyclomatic: cyclomaticComplexity(fset, fn),
 			Cognitive:  cognitiveComplexity(fset, fn),
@@ -54,6 +56,9 @@ func analyzeGoFile(path string) ([]GoFuncInfo, error) {
 		}
 
 		info.Lines = countNonBlankBodyLines(fset, fn)
+		if isMonolithicFunction(info.Lines, float64(info.Cognitive)) {
+			info.ExtractableBlocks = extractGoBlocks(fset, fn, file)
+		}
 
 		results = append(results, info)
 	}
@@ -78,8 +83,8 @@ func analyzeGoSource(src []byte) ([]GoFuncInfo, error) {
 
 		info := GoFuncInfo{
 			Name:       fn.Name.Name,
-			StartLine:  fset.Position(fn.Pos()).Line,
-			EndLine:    fset.Position(fn.End()).Line,
+			StartLine:  goPhysicalLine(fset, fn.Pos()),
+			EndLine:    goPhysicalLine(fset, fn.End()),
 			IsExported: isGoExported(fn.Name.Name),
 			Cyclomatic: cyclomaticComplexity(fset, fn),
 			Cognitive:  cognitiveComplexity(fset, fn),
@@ -91,6 +96,9 @@ func analyzeGoSource(src []byte) ([]GoFuncInfo, error) {
 		}
 
 		info.Lines = countNonBlankBodyLines(fset, fn)
+		if isMonolithicFunction(info.Lines, float64(info.Cognitive)) {
+			info.ExtractableBlocks = extractGoBlocks(fset, fn, file)
+		}
 
 		results = append(results, info)
 	}
@@ -134,8 +142,8 @@ func countNonBlankBodyLines(fset *token.FileSet, fn *ast.FuncDecl) int {
 		return 0
 	}
 
-	startLine := fset.Position(fn.Body.Lbrace).Line
-	endLine := fset.Position(fn.Body.Rbrace).Line
+	startLine := goPhysicalLine(fset, fn.Body.Lbrace)
+	endLine := goPhysicalLine(fset, fn.Body.Rbrace)
 
 	// For single-line functions, body is between braces on same line.
 	if startLine == endLine {
@@ -149,7 +157,7 @@ func countNonBlankBodyLines(fset *token.FileSet, fn *ast.FuncDecl) int {
 		if n == nil {
 			return false
 		}
-		line := fset.Position(n.Pos()).Line
+		line := goPhysicalLine(fset, n.Pos())
 		// Count unique lines that have AST nodes (excluding braces).
 		if line > startLine && line < endLine {
 			count++
