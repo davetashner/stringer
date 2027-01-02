@@ -55,6 +55,8 @@ type FunctionComplexity struct {
 	MaxNesting int     // max nesting depth: AST-derived (Go) or indentation-derived (regex)
 	ASTBased   bool    // true if analyzed via Go AST, false if regex-based
 	IsTest     bool    // true if the function lives in a test file or is itself a test (see isComplexityTestFile)
+
+	ExtractableBlocks []ExtractableBlock // bounded (30..150 line) slices for monolithic functions
 }
 
 // ComplexityMetrics holds structured metrics from the complexity scan.
@@ -369,18 +371,19 @@ func (c *ComplexityCollector) Collect(ctx context.Context, repoPath string, opts
 					funcName = gf.Receiver + "." + gf.Name
 				}
 				allFunctions = append(allFunctions, FunctionComplexity{
-					FilePath:   relPath,
-					FuncName:   funcName,
-					StartLine:  gf.StartLine,
-					EndLine:    gf.EndLine,
-					Lines:      gf.Lines,
-					Branches:   gf.Cyclomatic - 1, // branches = cyclomatic - 1
-					Score:      float64(gf.Cognitive),
-					Cyclomatic: gf.Cyclomatic,
-					Cognitive:  gf.Cognitive,
-					MaxNesting: gf.MaxNesting,
-					ASTBased:   true,
-					IsTest:     testFile,
+					FilePath:          relPath,
+					FuncName:          funcName,
+					StartLine:         gf.StartLine,
+					EndLine:           gf.EndLine,
+					Lines:             gf.Lines,
+					Branches:          gf.Cyclomatic - 1, // branches = cyclomatic - 1
+					Score:             float64(gf.Cognitive),
+					Cyclomatic:        gf.Cyclomatic,
+					Cognitive:         gf.Cognitive,
+					MaxNesting:        gf.MaxNesting,
+					ASTBased:          true,
+					IsTest:            testFile,
+					ExtractableBlocks: gf.ExtractableBlocks,
 				})
 			}
 		} else {
@@ -531,7 +534,7 @@ func extractFunctions(lines []string, relPath string, spec *langSpec, minLines i
 			// scores far below equally-branchy nested code (stringer-t98).
 			score := float64(nonBlank)/50.0 + body.WeightedBranches
 
-			results = append(results, FunctionComplexity{
+			fc := FunctionComplexity{
 				FilePath:   relPath,
 				FuncName:   funcName,
 				StartLine:  startLine,
@@ -540,7 +543,11 @@ func extractFunctions(lines []string, relPath string, spec *langSpec, minLines i
 				Score:      score,
 				MaxNesting: body.MaxNesting,
 				IsTest:     isTest,
-			})
+			}
+			if isMonolithicFunction(nonBlank, score) && (ext == ".py" || isJSExt(ext)) {
+				fc.ExtractableBlocks = extractRegexBlocks(lines, i, endIdx, ext)
+			}
+			results = append(results, fc)
 		}
 
 		if endIdx > i {
@@ -943,17 +950,24 @@ func regexComplexityDescription(fc FunctionComplexity, minScore float64) string 
 		b.WriteString("DISMISS: if the nesting mirrors an inherent structure (a state machine, a recursive descent), a rewrite may not clarify — close with a comment saying so.\n")
 	}
 	fmt.Fprintf(&b, "CONTEXT: fires at score ≥ %.1f; tune via collectors.complexity.min_complexity_score. Test files are skipped unless collectors.complexity.include_tests is true. Non-Go languages are analyzed heuristically (indentation-derived nesting); Go gets AST-based cognitive complexity.", minScore)
+	b.WriteString(formatExtractableHints(fc.ExtractableBlocks))
 	return b.String()
 }
 
 // complexityTags returns the base tags plus "test-file" when the function
-// is test code that was kept because include_tests is set, so consumers
-// can filter those findings downstream.
+// is test code that was kept because include_tests is set, and
+// "extractable-slice" when bounded refactoring candidates were identified,
+// so consumers can filter those findings downstream.
 func complexityTags(fc FunctionComplexity, base ...string) []string {
+	tags := make([]string, 0, len(base)+2)
+	tags = append(tags, base...)
 	if fc.IsTest {
-		return append(base, "test-file")
+		tags = append(tags, "test-file")
 	}
-	return base
+	if len(fc.ExtractableBlocks) > 0 {
+		tags = append(tags, "extractable-slice")
+	}
+	return tags
 }
 
 // astComplexityDescription builds the body for a Go AST-analyzed finding.
@@ -964,6 +978,7 @@ func astComplexityDescription(fc FunctionComplexity) string {
 	b.WriteString("WHY: cognitive complexity measures how much state a reader must hold; it grows superlinearly with nesting.\n")
 	b.WriteString("ACTION: extract the most deeply nested blocks into named functions; prefer early returns over else-chains.\n")
 	b.WriteString("DISMISS: table-driven or generated code with low nesting relative to cyclomatic count is often fine as-is — close with a comment saying so.")
+	b.WriteString(formatExtractableHints(fc.ExtractableBlocks))
 	return b.String()
 }
 
