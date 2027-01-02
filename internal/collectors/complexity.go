@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/davetashner/stringer/internal/collector"
 	"github.com/davetashner/stringer/internal/signal"
@@ -55,6 +56,8 @@ type FunctionComplexity struct {
 	MaxNesting int     // max nesting depth: AST-derived (Go) or indentation-derived (regex)
 	ASTBased   bool    // true if analyzed via Go AST, false if regex-based
 	IsTest     bool    // true if the function lives in a test file or is itself a test (see isComplexityTestFile)
+
+	ExtractableBlocks []ExtractableBlock // bounded (30..150 line) slices for monolithic functions
 }
 
 // ComplexityMetrics holds structured metrics from the complexity scan.
@@ -381,6 +384,8 @@ func (c *ComplexityCollector) Collect(ctx context.Context, repoPath string, opts
 					MaxNesting: gf.MaxNesting,
 					ASTBased:   true,
 					IsTest:     testFile,
+
+					ExtractableBlocks: gf.ExtractableBlocks,
 				})
 			}
 		} else {
@@ -531,7 +536,7 @@ func extractFunctions(lines []string, relPath string, spec *langSpec, minLines i
 			// scores far below equally-branchy nested code (stringer-t98).
 			score := float64(nonBlank)/50.0 + body.WeightedBranches
 
-			results = append(results, FunctionComplexity{
+			fc := FunctionComplexity{
 				FilePath:   relPath,
 				FuncName:   funcName,
 				StartLine:  startLine,
@@ -540,7 +545,11 @@ func extractFunctions(lines []string, relPath string, spec *langSpec, minLines i
 				Score:      score,
 				MaxNesting: body.MaxNesting,
 				IsTest:     isTest,
-			})
+			}
+			if isMonolithicFunction(nonBlank, score) && (ext == ".py" || isJSExt(ext)) {
+				fc.ExtractableBlocks = extractRegexBlocks(lines, i, endIdx, ext)
+			}
+			results = append(results, fc)
 		}
 
 		if endIdx > i {
@@ -573,42 +582,286 @@ func matchFuncStart(line string, spec *langSpec, lineNo int) (string, int) {
 	return "", 0
 }
 
-// extractBraceBody extracts the function body using brace depth tracking.
-// startIdx is the index of the line containing the function signature.
-// Braces inside string literals and comments are ignored (except in
-// .jsx/.tsx, where apostrophes in JSX text would read as open quotes). A
-// signature that reaches `;` before any brace — an abstract or interface
-// method, a C# expression-bodied member, a JS `const f = x => x + 1;` — has
-// no body, so the scan stops there instead of swallowing the next
-// function's braces (stringer-nxx.9).
-func extractBraceBody(lines []string, startIdx int, ext string) ([]string, int) {
-	depth := 0
-	started := false
-	stripStrings := ext != ".jsx" && ext != ".tsx"
+// jsDeclPrefixPattern matches JS/TS function or variable-arrow declarations
+// whose first '(' always opens a parameter list rather than a call wrapping a
+// callback argument.
+var jsDeclPrefixPattern = regexp.MustCompile(`^\s*(?:export\s+)?(?:(?:async\s+)?function\b|(?:const|let|var)\b)`)
 
-	for i := startIdx; i < len(lines); i++ {
-		line := lines[i]
-		if stripStrings {
-			line = stripStringsAndComments(line, ext)
-		}
-		for _, ch := range line {
-			switch ch {
-			case '{':
-				depth++
-				started = true
-			case '}':
-				depth--
+// jsArrowDeclPrefixPattern matches JS/TS variable declarations whose initializer
+// may be an arrow function (block-bodied or expression-bodied).
+var jsArrowDeclPrefixPattern = regexp.MustCompile(`^\s*(?:export\s+)?(?:const|let|var)\b`)
+
+// jsLineHasTopLevelBrace reports whether line contains an opening '{' at
+// parenthesis depth 0 (outside any parenthesized parameter or argument list).
+func jsLineHasTopLevelBrace(line string) bool {
+	parenDepth := 0
+	for _, ch := range line {
+		switch ch {
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '{':
+			if parenDepth == 0 {
+				return true
 			}
 		}
-		if started && depth <= 0 {
-			// Body is from line after the opening brace to this line.
+	}
+	return false
+}
+
+type jsArrowState struct {
+	depth          int
+	parenDepth     int
+	bracketDepth   int
+	exprBraceDepth int
+	started        bool
+	sawArrow       bool
+	inArrowExpr    bool
+	canCurry       bool
+	inComment      bool // inside a block comment left open in the arrow head
+}
+
+func (s *jsArrowState) atZero() bool {
+	return s.parenDepth == 0 && s.bracketDepth == 0 && s.exprBraceDepth == 0
+}
+
+// inHead reports whether the scanner is between an arrow and its body, or in
+// what may still be the parameter list of a curried arrow.
+func (s *jsArrowState) inHead() bool {
+	return !s.started && (s.sawArrow || (s.inArrowExpr && s.canCurry && s.atZero()))
+}
+
+func (s *jsArrowState) trackDelimiter(ch byte) {
+	switch ch {
+	case '(':
+		s.parenDepth++
+	case ')':
+		if s.parenDepth > 0 {
+			s.parenDepth--
+		}
+	case '[':
+		s.bracketDepth++
+	case ']':
+		if s.bracketDepth > 0 {
+			s.bracketDepth--
+		}
+	case '{':
+		s.exprBraceDepth++
+	case '}':
+		if s.exprBraceDepth > 0 {
+			s.exprBraceDepth--
+		}
+	}
+}
+
+func isCurryPrefixByte(ch byte) bool {
+	return ch == '(' || ch == ')' || ch == ':' || ch == ' ' || ch == '\t' || isIdentChar(ch)
+}
+
+// stepLine advances the arrow-body scanner across one preprocessed line.
+// It returns true if an expression-bodied arrow terminated at a top-level `;`.
+func (s *jsArrowState) stepLine(line string) bool {
+	for j := 0; j < len(line); j++ {
+		ch := line[j]
+		if s.started {
+			switch ch {
+			case '{':
+				s.depth++
+			case '}':
+				s.depth--
+			}
+			continue
+		}
+		if !s.sawArrow && !s.inArrowExpr {
+			if s.atZero() && ch == '=' && j+1 < len(line) && line[j+1] == '>' {
+				s.sawArrow = true
+				s.canCurry = true
+				j++
+				continue
+			}
+			if s.atZero() && ch == ';' {
+				return true
+			}
+			s.trackDelimiter(ch)
+			continue
+		}
+		if s.sawArrow {
+			if ch == ' ' || ch == '\t' {
+				continue
+			}
+			s.sawArrow = false
+			if ch == '{' {
+				s.started = true
+				s.depth = 1
+				continue
+			}
+			s.inArrowExpr = true
+		}
+		if s.atZero() {
+			if s.canCurry && ch == '=' && j+1 < len(line) && line[j+1] == '>' {
+				s.inArrowExpr = false
+				s.sawArrow = true
+				s.canCurry = true
+				j++
+				continue
+			}
+			if ch == ';' {
+				return true
+			}
+			if !isCurryPrefixByte(ch) {
+				s.canCurry = false
+			}
+		}
+		s.trackDelimiter(ch)
+	}
+	return false
+}
+
+// jsArrowExprContinues reports whether a balanced, semicolon-free arrow
+// expression on line i continues onto the following non-blank line.
+func jsArrowExprContinues(clean *braceLineCleaner, i int, trim string) bool {
+	if trim == "" || strings.HasSuffix(trim, ";") {
+		return false
+	}
+	if jsLineContinues(trim) {
+		return true
+	}
+	for k := i + 1; k < len(clean.lines); k++ {
+		nextTrim := strings.TrimSpace(clean.line(k))
+		if nextTrim == "" {
+			continue
+		}
+		// A leading `=>` follows a curried parameter list and a multiline comment.
+		return strings.HasPrefix(nextTrim, "=>") || jsNextLineContinues(nextTrim)
+	}
+	return false
+}
+
+// extractJSArrowBody extracts the body of a JS/TS `const`/`let`/`var` arrow
+// function. Block-bodied arrows (`=> { ... }`, including curried arrows
+// `a => b => { ... }`) return their brace-delimited body; expression-bodied
+// arrows (including semicolon-free `const make = () => ({ value: 1 })`,
+// multiline parenthesized objects/JSX, and bare expressions) stop at the end
+// of the expression and return nil so they never swallow a following function.
+// Comments between an arrow and its body are skipped, even across lines.
+func extractJSArrowBody(lines []string, startIdx int, ext string) ([]string, int) {
+	var st jsArrowState
+	clean := newBraceLineCleaner(lines, startIdx, ext)
+	for i := startIdx; i < len(lines); i++ {
+		raw, line := lines[i], clean.line(i)
+		if st.inComment {
+			end := strings.Index(raw, "*/")
+			if end < 0 {
+				continue
+			}
+			raw = raw[end+2:]
+			st.inComment = false
+			line = stripStringsAndComments(raw, ext)
+		}
+		if st.stepLine(line) {
+			return nil, i
+		}
+		if clean.lexer == nil && st.inHead() {
+			// The JSX/TSX lexer tracks multiline comments itself.
+			_, st.inComment = stripLiterals(raw, ext)
+		}
+		if st.inComment {
+			continue
+		}
+		if st.started && st.depth <= 0 {
 			bodyStart := startIdx + 1
 			if bodyStart > i {
 				return nil, i
 			}
 			return lines[bodyStart:i], i
 		}
-		if !started && strings.HasSuffix(strings.TrimSpace(line), ";") {
+		if !st.started && st.inArrowExpr && st.atZero() &&
+			!jsArrowExprContinues(clean, i, strings.TrimSpace(line)) {
+			return nil, i
+		}
+	}
+	if startIdx+1 < len(lines) {
+		return lines[startIdx+1:], len(lines) - 1
+	}
+	return nil, startIdx
+}
+
+// extractBraceBody extracts the function body using brace depth tracking.
+// startIdx is the index of the line containing the function signature.
+// Braces inside string literals, comments and JSX text are ignored. A
+// signature that reaches `;` before any brace — an abstract or interface
+// method, a C# expression-bodied member, a JS `const f = x => x + 1;` — has
+// no body, so the scan stops there instead of swallowing the next
+// function's braces (stringer-nxx.9).
+func extractBraceBody(lines []string, startIdx int, ext string) ([]string, int) {
+	clean := newBraceLineCleaner(lines, startIdx, ext)
+	if isJSExt(ext) && startIdx < len(lines) {
+		firstLine := clean.line(startIdx)
+		if jsArrowDeclPrefixPattern.MatchString(firstLine) && strings.Contains(firstLine, "=>") {
+			return extractJSArrowBody(lines, startIdx, ext)
+		}
+	}
+
+	depth := 0
+	parenDepth := 0
+	started := false
+	allowCallbackBrace := false
+
+	for i := startIdx; i < len(lines); i++ {
+		line := clean.line(i)
+		if i == startIdx && isJSExt(ext) {
+			// JS/TS callback calls matched by funcStart (e.g.
+			// `describe('suite', function() {`) open their body brace while
+			// the enclosing call's '(' is still open (parenDepth > 0). Allow
+			// a callback body brace after `)` or `=>` on the declaration line
+			// when it is not a `function`/`const`/`let`/`var` declaration and
+			// has no top-level `{` at parenDepth == 0 on that line.
+			allowCallbackBrace = !jsDeclPrefixPattern.MatchString(line) && !jsLineHasTopLevelBrace(line)
+		}
+		var prevNonSpace, prevPrevNonSpace byte
+		for j := 0; j < len(line); j++ {
+			ch := line[j]
+			if !started {
+				switch ch {
+				case '(':
+					parenDepth++
+				case ')':
+					if parenDepth > 0 {
+						parenDepth--
+					}
+				case '{':
+					isCallbackOpen := i == startIdx && allowCallbackBrace &&
+						(prevNonSpace == ')' || (prevPrevNonSpace == '=' && prevNonSpace == '>'))
+					if parenDepth == 0 || isCallbackOpen {
+						depth++
+						started = true
+					}
+				}
+				if ch != ' ' && ch != '\t' {
+					prevPrevNonSpace = prevNonSpace
+					prevNonSpace = ch
+				}
+				continue
+			}
+			switch ch {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+		}
+		if started && depth <= 0 {
+			// Body is from line after the opening signature to this line.
+			bodyStart := startIdx + 1
+			if bodyStart > i {
+				return nil, i
+			}
+			return lines[bodyStart:i], i
+		}
+		if !started && parenDepth == 0 && strings.HasSuffix(strings.TrimSpace(line), ";") {
 			return nil, i
 		}
 	}
@@ -626,8 +879,29 @@ func extractDedentBody(lines []string, startIdx int) ([]string, int) {
 	defLine := lines[startIdx]
 	defIndent := leadingSpaces(defLine)
 
+	// Advance past any multiline parameter list (`def foo(\n  a: int,\n) -> int:`).
+	sigEnd := startIdx
+	parenDepth := 0
+	for i := startIdx; i < len(lines); i++ {
+		clean := stripStringsAndComments(lines[i], ".py")
+		for _, ch := range clean {
+			switch ch {
+			case '(', '[', '{':
+				parenDepth++
+			case ')', ']', '}':
+				if parenDepth > 0 {
+					parenDepth--
+				}
+			}
+		}
+		sigEnd = i
+		if parenDepth == 0 {
+			break
+		}
+	}
+
 	// The body starts on the next line and must be indented more than the def.
-	bodyStart := startIdx + 1
+	bodyStart := sigEnd + 1
 	if bodyStart >= len(lines) {
 		return nil, startIdx
 	}
@@ -837,7 +1111,18 @@ func inferIndentUnit(indents map[int]bool) int {
 // `// if unset, defaults`) don't count as branches (stringer-sby). It is a
 // single-pass quote-state scan, deliberately line-local: multi-line
 // strings are already approximated by the surrounding heuristics.
+//
+// JS/TS regex literals are replaced by an empty string literal so delimiters
+// and quotes inside them (`/[(]/`, `/["{]/`) are never counted.
 func stripStringsAndComments(line, ext string) string {
+	clean, _ := stripLiterals(line, ext)
+	return clean
+}
+
+// stripLiterals implements stripStringsAndComments and also reports whether
+// the line ends inside an unterminated block comment.
+func stripLiterals(line, ext string) (string, bool) {
+	isJS := isJSExt(ext)
 	// Languages where # starts a comment.
 	hashComment := ext == ".py" || ext == ".rb" || ext == ".ex" || ext == ".exs"
 	// Rust lifetimes ('a) would read as an unterminated char literal and
@@ -876,21 +1161,88 @@ func stripStringsAndComments(line, ext string) string {
 			verbatim = ext == ".cs" && ch == '"' && precededByVerbatimPrefix(runes, i)
 			b.WriteRune(ch)
 		case ch == '/' && i+1 < len(runes) && runes[i+1] == '/':
-			return b.String()
+			return b.String(), false
 		case ch == '/' && i+1 < len(runes) && runes[i+1] == '*':
 			rest := string(runes[i+2:])
 			end := strings.Index(rest, "*/")
 			if end < 0 {
-				return b.String()
+				return b.String(), true
 			}
-			i += 2 + end + 1
+			// end is a byte offset; advance by runes.
+			i += 2 + utf8.RuneCountInString(rest[:end]) + 1
 		case ch == '#' && hashComment:
-			return b.String()
+			return b.String(), false
+		case ch == '/' && isJS:
+			if end := jsRegexLiteralEnd(runes, i, b.String()); end > 0 {
+				b.WriteString(`""`)
+				i = end - 1
+			} else {
+				b.WriteRune(ch)
+			}
 		default:
 			b.WriteRune(ch)
 		}
 	}
-	return b.String()
+	return b.String(), false
+}
+
+// jsRegexLiteralEnd returns the index just past the regex literal (including
+// its flags) opened by the '/' at runes[i], or -1 when that '/' is a division,
+// a comment opener or a JSX tag slash. before is the already-cleaned text preceding it.
+func jsRegexLiteralEnd(runes []rune, i int, before string) int {
+	if i+1 >= len(runes) || runes[i+1] == '/' || runes[i+1] == '*' || !jsRegexCanFollow(before, runes[i+1]) {
+		return -1
+	}
+	inClass := false
+	for j := i + 1; j < len(runes); j++ {
+		switch runes[j] {
+		case '\\':
+			j++
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if inClass {
+				continue
+			}
+			for j++; j < len(runes) && runes[j] >= 'a' && runes[j] <= 'z'; j++ {
+			}
+			return j
+		}
+	}
+	return -1
+}
+
+// jsRegexKeywords are keywords after which a '/' starts an expression.
+var jsRegexKeywords = rxWords("return typeof case in of delete void throw new else do instanceof await yield")
+
+// jsRegexCanFollow reports whether a '/' after the text before (and followed by
+// next) sits where an expression starts, making it a regex literal rather than
+// a division operator.
+func jsRegexCanFollow(before string, next rune) bool {
+	t := strings.TrimRight(before, " \t")
+	if t == "" {
+		// Line start: `/ x` and `/= x` continue a division, `/>` closes a JSX tag.
+		return !strings.ContainsRune(" \t=>", next)
+	}
+	last, head := t[len(t)-1], t[:len(t)-1]
+	switch last {
+	case '(', ',', '=', ':', '[', '&', '|', '?', '{', ';', '*', '%', '~', '^':
+		return true
+	case '+', '-':
+		return !strings.HasSuffix(head, string(last)) // `i++ / n` divides
+	case '>':
+		return strings.HasSuffix(head, "=") // `=> /re/`, but not JSX `<b>/`
+	case '!':
+		// A TypeScript non-null assertion (`x! / y`) is postfix.
+		return head == "" || (!isIdentChar(head[len(head)-1]) && !strings.ContainsRune(")]", rune(head[len(head)-1])))
+	}
+	start := len(t)
+	for start > 0 && isIdentChar(t[start-1]) {
+		start--
+	}
+	return jsRegexKeywords[t[start:]] && !strings.HasSuffix(t[:start], ".")
 }
 
 // precededByVerbatimPrefix reports whether the quote at runes[i] opens a C#
@@ -943,17 +1295,24 @@ func regexComplexityDescription(fc FunctionComplexity, minScore float64) string 
 		b.WriteString("DISMISS: if the nesting mirrors an inherent structure (a state machine, a recursive descent), a rewrite may not clarify — close with a comment saying so.\n")
 	}
 	fmt.Fprintf(&b, "CONTEXT: fires at score ≥ %.1f; tune via collectors.complexity.min_complexity_score. Test files are skipped unless collectors.complexity.include_tests is true. Non-Go languages are analyzed heuristically (indentation-derived nesting); Go gets AST-based cognitive complexity.", minScore)
+	b.WriteString(formatExtractableHints(fc.ExtractableBlocks))
 	return b.String()
 }
 
 // complexityTags returns the base tags plus "test-file" when the function
-// is test code that was kept because include_tests is set, so consumers
-// can filter those findings downstream.
+// is test code that was kept because include_tests is set, and
+// "extractable-slice" when bounded refactoring candidates were identified,
+// so consumers can filter those findings downstream.
 func complexityTags(fc FunctionComplexity, base ...string) []string {
+	tags := make([]string, 0, len(base)+2)
+	tags = append(tags, base...)
 	if fc.IsTest {
-		return append(base, "test-file")
+		tags = append(tags, "test-file")
 	}
-	return base
+	if len(fc.ExtractableBlocks) > 0 {
+		tags = append(tags, "extractable-slice")
+	}
+	return tags
 }
 
 // astComplexityDescription builds the body for a Go AST-analyzed finding.
@@ -964,6 +1323,7 @@ func astComplexityDescription(fc FunctionComplexity) string {
 	b.WriteString("WHY: cognitive complexity measures how much state a reader must hold; it grows superlinearly with nesting.\n")
 	b.WriteString("ACTION: extract the most deeply nested blocks into named functions; prefer early returns over else-chains.\n")
 	b.WriteString("DISMISS: table-driven or generated code with low nesting relative to cyclomatic count is often fine as-is — close with a comment saying so.")
+	b.WriteString(formatExtractableHints(fc.ExtractableBlocks))
 	return b.String()
 }
 
